@@ -168,6 +168,9 @@ const FuncSym = struct {
     /// (index into the module's dwarf strings).
     real: ?*FuncSym = null,
     inline_name: u32 = none,
+    /// A stretch of code no symbol covers, named after its module and offset
+    /// (see ModInfo.gapFor).
+    gap: bool = false,
 };
 
 const Row = struct {
@@ -185,27 +188,84 @@ const ModInfo = struct {
     rows: []Row, // sorted by addr
     files: [][:0]const u8, // module-local file table
     file_published: []u32, // module-local → shared file index
-    /// pseudo-function covering code with no symbol
+    /// pseudo-function covering code with no symbol, where there's no gap
+    /// for it (see gapFor)
     unknown: FuncSym,
     /// inlined calls, from the module's DWARF (link-time addresses)
     inl: dwarf.Inlines = .{},
     /// runtime address - link-time address
     bias: u64 = 0,
+    /// its executable segments, [start, end)
+    exec: [4][2]u64 = undefined,
+    n_exec: usize = 0,
+    /// pseudo-functions for code between symbols, by start
+    gaps: std.AutoHashMapUnmanaged(u64, *FuncSym) = .empty,
 
     /// innermost inlined call covering `pc`
     fn inlineAt(m: *const ModInfo, pc: u64) ?u32 {
         return m.inl.lookup(pc -% m.bias);
     }
 
+    /// The symbol covering `pc`, or `unknown`.
     fn findFunc(m: *ModInfo, pc: u64) *FuncSym {
+        const lo = m.funcsUpTo(pc);
+        if (lo > 0 and pc < m.funcs[lo - 1].end) return &m.funcs[lo - 1];
+        return &m.unknown;
+    }
+
+    /// How many symbols start at or before `pc`.
+    fn funcsUpTo(m: *const ModInfo, pc: u64) usize {
         var lo: usize = 0;
         var hi: usize = m.funcs.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (m.funcs[mid].start <= pc) lo = mid + 1 else hi = mid;
         }
-        if (lo > 0 and pc < m.funcs[lo - 1].end) return &m.funcs[lo - 1];
-        return &m.unknown;
+        return lo;
+    }
+
+    /// Where no symbol covers `pc` (a stripped library's internal functions,
+    /// say), a pseudo-function for the stretch of its executable segment
+    /// between the symbols before and after it, in pieces of at most
+    /// `gap_max` bytes, named "module+0xoffset": something to count and
+    /// disassemble. Null if `pc` isn't in an executable segment.
+    fn gapFor(m: *ModInfo, pc: u64) ?*FuncSym {
+        const gap_max = 16 << 10;
+        const seg = for (m.exec[0..m.n_exec]) |s| {
+            if (pc >= s[0] and pc < s[1]) break s;
+        } else return null;
+        const lo = m.funcsUpTo(pc);
+        var start = seg[0];
+        var end = seg[1];
+        if (lo > 0) start = @max(start, m.funcs[lo - 1].end);
+        if (lo < m.funcs.len) end = @min(end, m.funcs[lo].start);
+        if (pc < start or pc >= end) return null;
+        if (end - start > gap_max) {
+            start += (pc - start) / gap_max * gap_max;
+            end = @min(end, start + gap_max);
+        }
+        const gop = m.gaps.getOrPut(gpa, start) catch return null;
+        if (gop.found_existing) return gop.value_ptr.*;
+        const sym = gpa.create(FuncSym) catch {
+            _ = m.gaps.remove(start);
+            return null;
+        };
+        const name = std.fmt.allocPrintSentinel(gpa, "{s}+0x{x}", .{ std.fs.path.basename(m.path), start - m.base }, 0) catch {
+            gpa.destroy(sym);
+            _ = m.gaps.remove(start);
+            return null;
+        };
+        sym.* = .{ .start = start, .end = end, .name = name, .gap = true };
+        gop.value_ptr.* = sym;
+        return sym;
+    }
+
+    /// The function `pc` is in, to attribute code to: its symbol, or else
+    /// its gap.
+    fn codeSym(m: *ModInfo, pc: u64) *FuncSym {
+        const f = m.findFunc(pc);
+        if (f != &m.unknown) return f;
+        return m.gapFor(pc) orelse f;
     }
 
     fn firstRowAtOrAfter(m: *const ModInfo, addr: u64) usize {
@@ -219,7 +279,10 @@ const ModInfo = struct {
     }
 
     /// index of the line-table row covering `pc`, if any
-    fn findRow(m: *const ModInfo, pc: u64) ?*const Row {
+    /// The line row covering `pc`, in the function starting at `func_start`: a
+    /// row from before it is the end of some other code's line table (as when
+    /// the function has no line info of its own), not this code's line.
+    fn findRow(m: *const ModInfo, pc: u64, func_start: u64) ?*const Row {
         var lo: usize = 0;
         var hi: usize = m.rows.len;
         while (lo < hi) {
@@ -228,7 +291,7 @@ const ModInfo = struct {
         }
         if (lo == 0) return null;
         const row = &m.rows[lo - 1];
-        return if (row.line == 0) null else row;
+        return if (row.line == 0 or row.addr < func_start) null else row;
     }
 };
 
@@ -274,7 +337,7 @@ var inline_syms: std.AutoHashMapUnmanaged(struct { u64, u32 }, *FuncSym) = .empt
 /// the out-of-line function. Caller holds `lock`.
 fn symFor(m: *ModInfo, pc: u64) *FuncSym {
     const real = m.findFunc(pc);
-    if (real == &m.unknown) return real;
+    if (real == &m.unknown) return m.gapFor(pc) orelse real;
     const node = m.inlineAt(pc) orelse return real;
     return inlineSym(m, real, m.inl.nodes[node].name) orelse real;
 }
@@ -429,6 +492,30 @@ fn loadModule(pc: u64) ?*ModInfo {
         _ = c.drsym_enumerate_symbols_ex(data.*.full_path, collectSymbol, @sizeOf(c.drsym_info_t), &ctx, c.DRSYM_DEFAULT_FLAGS);
         _ = c.drsym_enumerate_lines(data.*.full_path, collectLine, &ctx);
     }
+    const segs: []const c.module_segment_data_t = if (data.*.segments != null) data.*.segments[0..data.*.num_segments] else &.{};
+    // No symbols from the file: there may be none (the vDSO has no file), but
+    // the image in memory may still carry a symbol table, as the vDSO's does
+    // where its code is, when the image says (see below)
+    var text: ?[2]u64 = null;
+    if (ctx.funcs.items.len == 0) {
+        const image_end: u64 = if (segs.len > 0) @intFromPtr(segs[0].end) else base + ctx.size;
+        const image: []const u8 = @as([*]const u8, @ptrFromInt(base))[0..@intCast(image_end - base)];
+        if (dwarf.Elf.parse(image)) |elf| {
+            const Collect = struct {
+                ctx: *LoadCtx,
+                load_base: u64,
+                fn add(self: @This(), sym: dwarf.Elf.Symbol) void {
+                    const off = sym.addr -% self.load_base;
+                    if (sym.size == 0 or off >= self.ctx.size) return;
+                    const name = gpa.dupeSentinel(u8, sym.name, 0) catch return;
+                    self.ctx.funcs.append(gpa, .{ .start = self.ctx.base + off, .end = self.ctx.base + off + sym.size, .name = name }) catch gpa.free(name);
+                }
+            };
+            elf.funcSymbols(Collect{ .ctx = &ctx, .load_base = elf.load_base }, Collect.add);
+            // its one segment starts with headers: code to disassemble is .text
+            if (elf.section(".text")) |t| text = .{ @intFromPtr(t.ptr), @intFromPtr(t.ptr) + t.len };
+        } else |_| {}
+    }
     std.mem.sort(FuncSym, ctx.funcs.items, {}, lessFunc);
     std.mem.sort(Row, ctx.rows.items, {}, lessRow);
     // drop aliases (several names for one address): keep the first
@@ -464,6 +551,19 @@ fn loadModule(pc: u64) ?*ModInfo {
         },
     };
     @memset(m.file_published, none);
+    for (segs) |s| {
+        if (s.prot & c.DR_MEMPROT_EXEC == 0 or m.n_exec == m.exec.len) continue;
+        m.exec[m.n_exec] = .{ @intFromPtr(s.start), @intFromPtr(s.end) };
+        m.n_exec += 1;
+    }
+    if (segs.len == 0) {
+        m.exec[0] = .{ m.base, m.end };
+        m.n_exec = 1;
+    }
+    if (text) |t| {
+        m.exec[0] = t;
+        m.n_exec = 1;
+    }
     if (data.*.full_path != null) loadInlines(m, data.*.full_path);
     modules.append(gpa, m) catch return null;
 
@@ -522,6 +622,9 @@ fn lookupByName(name: []const u8) ?Hit {
 
     for (order.items) |m| {
         for (m.funcs) |*f| if (std.mem.eql(u8, f.name, name)) consider(&best, &best_samples, .{ .mod = m, .sym = f });
+        // code between symbols, as "module+0xoffset"
+        var gaps = m.gaps.valueIterator();
+        while (gaps.next()) |g| if (std.mem.eql(u8, g.*.name, name)) consider(&best, &best_samples, .{ .mod = m, .sym = g.* });
     }
     var it = inline_syms.valueIterator();
     while (it.next()) |s| {
@@ -723,7 +826,7 @@ fn eventEndTrace(drcontext: ?*anyopaque, tag: ?*anyopaque, next_tag: ?*anyopaque
     defer lock.unlock();
     const m = moduleFor(a) orelse return c.CUSTOM_TRACE_END_NOW;
     if (b < m.base or b >= m.end) return c.CUSTOM_TRACE_END_NOW;
-    return if (m.findFunc(a) == m.findFunc(b)) c.CUSTOM_TRACE_DR_DECIDES else c.CUSTOM_TRACE_END_NOW;
+    return if (m.codeSym(a) == m.codeSym(b)) c.CUSTOM_TRACE_DR_DECIDES else c.CUSTOM_TRACE_END_NOW;
 }
 
 fn attributeSample(s: *const Ring.Slot) void {
@@ -740,7 +843,7 @@ fn attributeSample(s: *const Ring.Slot) void {
     if (f == none) return;
     Session.add(&session.funcs[f].samples, 1);
     _ = session.addPcSamples(pc, 1);
-    if (m.findRow(pc)) |row| {
+    if (m.findRow(pc, sym.start)) |row| {
         _ = session.addLineSamples(publishModuleFile(m, row.file), row.line, 1);
     }
 
@@ -763,8 +866,8 @@ fn attributeSample(s: *const Ring.Slot) void {
 /// `frames` is full.
 fn appendFrames(pc: u64, frames: *[shm.max_depth]u32, n: *usize) bool {
     const m = loadModule(pc) orelse return true;
-    const real = m.findFunc(pc);
-    if (real != &m.unknown) {
+    const real = m.codeSym(pc);
+    if (real != &m.unknown and !real.gap) {
         var node = m.inlineAt(pc);
         while (node) |nd| {
             if (n.* == frames.len) return false;
@@ -1155,7 +1258,7 @@ fn publishBb(f: Focus, rec: *BbRec) void {
     var lines: [64]Key = undefined;
     var n: usize = 0;
     // the row covering the block's first instruction...
-    if (m.findRow(rec.start)) |row| {
+    if (m.findRow(rec.start, f.sym.start)) |row| {
         lines[0] = .{ .file = row.file, .line = row.line, .site = m.inlineAt(rec.start) orelse none };
         n = 1;
     }
@@ -1310,7 +1413,7 @@ fn publishInsns(m: *ModInfo, sym: *FuncSym, fidx: u32) void {
         const insn = &session.insns[first + n];
         insn.* = .{ .addr = pc, .target = direct_target, .file = none, .line = 0, .len = @intCast(@intFromPtr(next) - pc), .kind = kind, .text = @splat(0) };
         shm.setCstr(&insn.text, text[start..len]);
-        if (m.findRow(pc)) |row| {
+        if (m.findRow(pc, sym.start)) |row| {
             insn.file = publishModuleFile(m, row.file);
             insn.line = row.line;
         }
@@ -1646,7 +1749,7 @@ fn siteFor(addr: u64, kind: shm.SiteKind, arg: u8) ?u32 {
     const id = session.n_sites;
     if (id >= shm.max_sites) return null;
     const m = moduleFor(addr) orelse return null;
-    const func = publishFunc(m, m.findFunc(addr));
+    const func = publishFunc(m, m.codeSym(addr));
     if (func == none) return null;
     const rec = gpa.create(SiteRec) catch return null;
     rec.* = .{ .id = id, .kind = kind, .arg = arg };
@@ -1996,6 +2099,17 @@ var parked: u32 = 0;
 fn clientThread(_: ?*anyopaque) callconv(.c) void {
     var dropped: u64 = 0;
     while (@atomicLoad(u32, &exiting, .acquire) == 0) {
+        // `bx stop`, when its SIGTERM didn't take: DynamoRIO 11.3 can leave a
+        // signal pending forever on a thread that was blocked in a syscall
+        // (e.g. pthread_join) while a flush suspended it
+        const exit_sig = Session.load(&session.exit_request);
+        if (exit_sig != 0) {
+            log("bx: exiting on request (signal {d})\n", .{exit_sig});
+            // eventExit runs on this thread now: don't make it wait for us
+            @atomicStore(u32, &parked, 1, .release);
+            // bits 8-15 name a signal to die of, as if killed by it
+            c.dr_exit_process(@intCast((exit_sig & 0xff) << 8));
+        }
         var n: usize = 0;
         while (ring.pop(&dropped)) |s| : (n += 1) {
             attributeSample(&s);
@@ -2070,6 +2184,12 @@ fn freeAll() void {
         gpa.free(m.file_published);
         gpa.free(m.path);
         gpa.free(m.unknown.name);
+        var gaps = m.gaps.valueIterator();
+        while (gaps.next()) |g| {
+            gpa.free(g.*.name);
+            gpa.destroy(g.*);
+        }
+        m.gaps.deinit(gpa);
         m.inl.deinit(gpa);
         gpa.destroy(m);
     }

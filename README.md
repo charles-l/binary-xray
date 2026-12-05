@@ -6,6 +6,8 @@ Works on Linux x86_64 with binaries built with debug info (`-g`).
 
 https://user-images.githubusercontent.com/1291012/220166020-2725b953-20f5-48e9-a0b6-cec334201072.mp4
 
+![bxtop zoomed into a function: exact executions per line, loop trip counts and branch outcomes, and with dataflow on, its arguments, divisor, load strides and working set](docs/bxtop-dataflow.png)
+
 ### building
 
 Requirements:
@@ -24,7 +26,8 @@ zig build -Ddynamorio=/path/to/DynamoRIO-Linux-11.3.0
 ```
 
 `-Ddynamorio` can also be supplied by setting `DYNAMORIO_HOME`. Without it, only the viewers are built
-(`zig build tui` builds just the terminal tools, `bx` and `bxtop`). Run the unit tests with `zig build test`.
+(`zig build tui` builds just the terminal tools, `bx` and `bxtop`). Run the unit tests with `zig build test`;
+`tools/screenshots/shoot.sh` regenerates the screenshots in `docs/` from live bxtop screens.
 
 DynamoRIO only supports glibc, so the client (`libbx.so`) is always built for glibc;
 the target program must be a glibc program too.
@@ -72,9 +75,19 @@ with `↑`/`↓` (or `j`/`k`) and press `enter` to zoom in: from then on every b
 of that function is counted exactly, and bxtop shows per-line executions per second,
 total executions and samples next to the source. `d` switches to its disassembly,
 annotated the same way per instruction and grouped under source lines (handy at `-O2`,
-where lines are a rough guide). `v` turns on dataflow profiling for it (below).
+where lines are a rough guide; a function without line info, from a library or a binary
+built without `-g`, opens on it directly). Code no symbol covers, like a stripped
+library's internal functions, is listed by module and offset (`libc.so.6+0x9236e`: the
+stretch between the symbols around it) and zooms in the same way; the vDSO's functions
+are named from its in-memory symbol table. `v` turns on dataflow profiling for it (below).
 `b`/`esc` goes back (and stops
-counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
+counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits. The list
+keeps its order steady (rows only trade places when one is clearly hotter) and the cursor
+stays on the function you picked as rows move; `p` freezes the order altogether.
+
+![bxtop's function list: share of recent, total and inclusive samples, with inlined functions named after where they were inlined](docs/bxtop-functions.png)
+
+![bxtop's disassembly view of an -O2 function: executions per instruction under their source lines, a loop's iterations per entry and how often each branch is taken](docs/bxtop-disasm.png)
 
 `bxtop --dump [--focus NAME [--disasm] [--dataflow] [--ab LIB.so:FN]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
 prints the same tables once,
@@ -90,8 +103,15 @@ follow whatever bxtop has focused.
 
 ```
 cc -g -O2 -pthread examples/hotspots.c -o hotspots
-drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
-./zig-out/bin/bxtop                                   # pick `heavy`, press enter
+./zig-out/bin/bx run ./hotspots 4 60     # 4 threads, 60 seconds: pick `heavy`, press enter
+```
+
+and `examples/dataflow.c` walks memory sequentially, with a stride, and at random (the
+screenshot at the top):
+
+```
+cc -g -O2 -pthread examples/dataflow.c -o dataflow
+./zig-out/bin/bx run --focus walk --dataflow ./dataflow 60
 ```
 
 ### how it works
@@ -110,10 +130,17 @@ drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
   `-fno-omit-frame-pointer` (some distributions' libraries, glibc included, are built
   without), and a sample in a leaf function that sets up no frame skips its caller.
 * **Loops and branches:** in focus mode bxtop notes, per line and per instruction, how
-  many iterations each loop runs per entry and how often each conditional branch is
-  taken. Both come from the exact block counts and the function's control flow graph;
-  the few branches whose outcome the graph can't tell get a counter of their own.
-  `--dump --focus` also lists the hottest call sites.
+  many iterations each loop runs per entry ("loop 4001×/entry": counted in machine code,
+  so an unrolled loop shows fewer than the source) and what each conditional branch
+  does. A branch that can leave its loop says how often it does ("exits loop 0.02%"),
+  one that can steer around a whole loop says how often it skips it ("skips loop 0%"),
+  and any other says how often it's taken ("taken 33%": in the machine code's sense, which
+  the compiler may have flipped from the source's). A line's note leaves out branches that
+  run under 1% as often as its busiest one, such as the checks before a loop, and only
+  counts them ("+3 cold"); `d` shows each one. Branches near 0% or 100% are cheap;
+  the ones in between are where the CPU mispredicts. All of it comes from the exact block
+  counts and the function's control flow graph; the few branches whose outcome the graph
+  can't tell get a counter of their own. `--dump --focus` also lists the hottest call sites.
 * **Dataflow, opt-in (`v`):** the focused code also records what it works on: argument
   values at entry, divisors, and the addresses of its loads and stores (not stack ones).
   bxtop shows the common values ("÷3 100%", "rdx 16 50% 1 50%": constants worth
