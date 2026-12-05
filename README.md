@@ -76,7 +76,10 @@ of that function is counted exactly, and bxtop shows per-line executions per sec
 total executions and samples next to the source. `d` switches to its disassembly,
 annotated the same way per instruction and grouped under source lines (handy at `-O2`,
 where lines are a rough guide; a function without line info, from a library or a binary
-built without `-g`, opens on it directly). `v` turns on dataflow profiling for it (below).
+built without `-g`, opens on it directly). Code no symbol covers, like a stripped
+library's internal functions, is listed by module and offset (`libc.so.6+0x9236e`: the
+stretch between the symbols around it) and zooms in the same way; the vDSO's functions
+are named from its in-memory symbol table. `v` turns on dataflow profiling for it (below).
 `b`/`esc` goes back (and stops
 counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
 

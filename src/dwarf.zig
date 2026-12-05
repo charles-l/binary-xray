@@ -72,6 +72,35 @@ pub const Elf = struct {
         }
         return null;
     }
+
+    pub const Symbol = struct {
+        /// into the ELF's bytes
+        name: []const u8,
+        /// link-time address
+        addr: u64,
+        size: u64,
+    };
+
+    /// Calls `f(ctx, symbol)` for each defined function symbol in .symtab,
+    /// or if there's none, .dynsym (all a vDSO or a stripped library has).
+    pub fn funcSymbols(e: Elf, ctx: anytype, comptime f: fn (@TypeOf(ctx), Symbol) void) void {
+        const tabs = [_][2][]const u8{ .{ ".symtab", ".strtab" }, .{ ".dynsym", ".dynstr" } };
+        for (tabs) |t| {
+            const syms = e.section(t[0]) orelse continue;
+            const strs = e.section(t[1]) orelse continue;
+            var off: usize = 0;
+            while (off + 24 <= syms.len) : (off += 24) {
+                const name_off = rd(u32, syms, off) catch break;
+                const info = syms[off + 4];
+                const shndx = rd(u16, syms, off + 6) catch break;
+                const addr = rd(u64, syms, off + 8) catch break;
+                const size = rd(u64, syms, off + 16) catch break;
+                if (info & 0xf != 2 or shndx == 0 or addr == 0 or name_off >= strs.len) continue; // STT_FUNC, defined
+                f(ctx, .{ .name = std.mem.sliceTo(strs[name_off..], 0), .addr = addr, .size = size });
+            }
+            return;
+        }
+    }
 };
 
 fn rd(comptime T: type, b: []const u8, off: u64) error{InvalidDebugInfo}!T {

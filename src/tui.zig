@@ -984,6 +984,8 @@ const Ui = struct {
     tree_top: usize = 0,
     io: std.Io,
     status: []const u8 = "",
+    /// when zoomInto asked the client to count a function
+    zoom_t: f64 = 0,
 
     fn handle(ui: *Ui, key: Key, page: usize) bool {
         const s = ui.m.s;
@@ -1036,6 +1038,7 @@ const Ui = struct {
         ui.m.s.requestFocus(f);
         ui.in_lines = true;
         ui.line_top = 0;
+        ui.zoom_t = now();
         ui.status = "";
     }
 
@@ -1192,7 +1195,7 @@ const Ui = struct {
             s.funcName(fi),
             s.funcName(owner),
             insns.len,
-            if (s.funcs[fi].file == shm.none) "no line info (built without -g?)" else "d: source",
+            if (s.funcs[fi].file == shm.none) "no line info (no -g, or a library)" else "d: source",
             if (Session.load(&s.dataflow_current) != 0) "on" else "off",
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
@@ -1256,6 +1259,14 @@ const Ui = struct {
         const s = ui.m.s;
         const m = &ui.m;
         const fi = s.currentFocus() orelse {
+            // the client answers within a few of its 20ms rounds, unless it
+            // can't count this one (no code range: not in executable memory)
+            if (now() - ui.zoom_t > 3) {
+                s.requestFocus(null);
+                ui.in_lines = false;
+                ui.status = "couldn't count that one: it has no code range to instrument";
+                return;
+            }
             try out.appendSlice(gpa, " switching to exact counting...\x1b[K\r\n");
             return;
         };
