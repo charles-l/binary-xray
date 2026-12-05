@@ -81,7 +81,9 @@ library's internal functions, is listed by module and offset (`libc.so.6+0x9236e
 stretch between the symbols around it) and zooms in the same way; the vDSO's functions
 are named from its in-memory symbol table. `v` turns on dataflow profiling for it (below).
 `b`/`esc` goes back (and stops
-counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
+counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits. The list
+keeps its order steady (rows only trade places when one is clearly hotter) and the cursor
+stays on the function you picked as rows move; `p` freezes the order altogether.
 
 ![bxtop's function list: share of recent, total and inclusive samples, with inlined functions named after where they were inlined](docs/bxtop-functions.png)
 

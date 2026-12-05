@@ -35,7 +35,8 @@ const usage =
     \\
     \\keys: up/down/j/k move, pgup/pgdn page, enter focus function (exact line counts),
     \\      c callers/callees of the function, b/esc/left back, d toggle disassembly,
-    \\      v toggle dataflow profiling, s cycle sort (recent/total/inclusive), q quit
+    \\      v toggle dataflow profiling, s cycle sort (recent/total/inclusive),
+    \\      p freeze the order of the list, q quit
     \\
 ;
 
@@ -152,6 +153,12 @@ const Model = struct {
     sample_rate: view.Rates = .{},
     last_t: f64,
     sort: Sort = .recent,
+    /// the sort `order` was last put in from scratch (see reorder)
+    ordered_by: ?Sort = null,
+    /// keep the order as it is (p)
+    frozen: bool = false,
+    /// sort from scratch every time (reports: exact, not steady)
+    strict: bool = false,
 
     // focused function
     exec: std.ArrayList(u64) = .empty,
@@ -162,6 +169,71 @@ const Model = struct {
     branches: std.ArrayList(view.BranchStat) = .empty,
     loops: std.ArrayList(view.Loop) = .empty,
     lines_for: ?u32 = null,
+
+    /// Orders the functions by `sort`, steadily: the list keeps its previous
+    /// order where neighbours are close, so rows don't trade places at every
+    /// refresh. (With `frozen`, only new functions are added, at the end.)
+    fn reorder(m: *Model, gpa: Allocator) !void {
+        const n_funcs = m.samples.items.len;
+        // functions only ever seen as callers have no samples of their own
+        const listed = struct {
+            fn f(mm: *const Model, i: usize) bool {
+                return mm.samples.items[i] != 0 or mm.incl.items[i] != 0;
+            }
+        }.f;
+        var seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, n_funcs);
+        defer seen.deinit(gpa);
+        // the previous order, then newcomers
+        var w: usize = 0;
+        for (m.order.items) |i| {
+            if (i >= n_funcs or !listed(m, i) or seen.isSet(i)) continue;
+            seen.set(i);
+            m.order.items[w] = i;
+            w += 1;
+        }
+        m.order.items.len = w;
+        for (0..n_funcs) |i| if (!seen.isSet(i) and listed(m, i)) try m.order.append(gpa, @intCast(i));
+        if (m.frozen) return;
+
+        const key = struct {
+            fn f(mm: *const Model, i: u32) f64 {
+                return switch (mm.sort) {
+                    .recent => mm.rates.rate.items[i],
+                    .total => @floatFromInt(mm.samples.items[i]),
+                    .inclusive => @floatFromInt(mm.incl.items[i]),
+                };
+            }
+        }.f;
+        if (m.ordered_by != m.sort or m.strict) {
+            // a new sort (or the first): from scratch
+            m.ordered_by = m.sort;
+            std.mem.sort(u32, m.order.items, m, struct {
+                fn lt(mm: *const Model, a: u32, b: u32) bool {
+                    const ka = key(mm, a);
+                    const kb = key(mm, b);
+                    if (ka != kb) return ka > kb;
+                    return mm.samples.items[a] > mm.samples.items[b];
+                }
+            }.lt);
+            return;
+        }
+        // Neighbours swap only when the lower one is clearly ahead: for the
+        // smoothed recent rates by 30% and a sample a second, for the counts
+        // (which only grow) by any amount. Bubble passes: few moves each time.
+        const factor: f64, const slack: f64 = if (m.sort == .recent) .{ 1.3, 1 } else .{ 1, 0 };
+        const items = m.order.items;
+        var pass: usize = 0;
+        while (pass < items.len) : (pass += 1) {
+            var swapped = false;
+            for (0..items.len -| 1) |j| {
+                if (key(m, items[j + 1]) > key(m, items[j]) * factor + slack) {
+                    std.mem.swap(u32, &items[j], &items[j + 1]);
+                    swapped = true;
+                }
+            }
+            if (!swapped) break;
+        }
+    }
 
     /// `alpha`: weight of this interval in the smoothed rates; null = ~1.5s smoothing
     fn update(m: *Model, gpa: Allocator, alpha_override: ?f64) !void {
@@ -179,26 +251,7 @@ const Model = struct {
         m.total_rate = 0;
         for (m.rates.rate.items) |r| m.total_rate += r;
 
-        m.order.clearRetainingCapacity();
-        for (0..m.samples.items.len) |i| {
-            // functions only ever seen as callers have no samples of their own
-            if (m.samples.items[i] == 0 and m.incl.items[i] == 0) continue;
-            try m.order.append(gpa, @intCast(i));
-        }
-        std.mem.sort(u32, m.order.items, m, struct {
-            fn lt(mm: *const Model, a: u32, b: u32) bool {
-                switch (mm.sort) {
-                    .recent => {
-                        const ra = mm.rates.rate.items[a];
-                        const rb = mm.rates.rate.items[b];
-                        if (ra != rb) return ra > rb;
-                    },
-                    .inclusive => if (mm.incl.items[a] != mm.incl.items[b]) return mm.incl.items[a] > mm.incl.items[b],
-                    .total => {},
-                }
-                return mm.samples.items[a] > mm.samples.items[b];
-            }
-        }.lt);
+        try m.reorder(gpa);
 
         if (m.s.currentFocus()) |f| {
             if (m.lines_for != f) {
@@ -606,7 +659,7 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
 
     // Two snapshots `wait` apart, with the second at full weight: the rates are
     // exactly the averages over the wait.
-    var m: Model = .{ .s = s, .last_t = now() };
+    var m: Model = .{ .s = s, .last_t = now(), .strict = true };
     try m.update(gpa, 1);
     try io.sleep(.fromNanoseconds(@intFromFloat(a.wait_s * 1e9)), .awake);
     try m.update(gpa, 1);
@@ -640,7 +693,7 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
     if (focused) |fi| {
         const f = &s.funcs[fi];
         const has_lines = f.file != shm.none;
-        try out.print(gpa, "\n{s} ({s}), {d} blocks counted exactly over {d:.1}s:\n", .{
+        try out.print(gpa, "\n{s} ({s}), {d} basic blocks, over {d:.1}s:\n", .{
             s.funcName(fi), if (has_lines) s.filePath(f.file) else "no line info", view.instrumentedBlocks(s, fi), a.wait_s,
         });
         if (has_lines) try out.print(gpa, "{s:>6} {s:>10} {s:>12} {s:>8}\n", .{ "LINE", "EXEC/s", "EXECS", "SAMPLES" });
@@ -907,7 +960,7 @@ fn termSize() struct { rows: usize, cols: usize } {
     return .{ .rows = 24, .cols = 80 };
 }
 
-const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm, tree, dataflow };
+const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm, tree, dataflow, freeze };
 
 fn readKeys(buf: []Key) []Key {
     var bytes: [64]u8 = undefined;
@@ -950,6 +1003,7 @@ fn readKeys(buf: []Key) []Key {
             'd' => .disasm,
             'c' => .tree,
             'v' => .dataflow,
+            'p' => .freeze,
             else => .none,
         };
         k += 1;
@@ -994,6 +1048,7 @@ const Ui = struct {
         switch (key) {
             .quit => return false,
             .sort => ui.m.sort = ui.m.sort.next(),
+            .freeze => ui.m.frozen = !ui.m.frozen,
             .tree => if (ui.in_lines) {} else if (ui.in_tree) {
                 ui.tree_dir = if (ui.tree_dir == .callers) .callees else .callers;
                 ui.tree_sel = 0;
@@ -1030,7 +1085,28 @@ const Ui = struct {
             .end => cursor.* = std.math.maxInt(usize) / 2,
             .none => {},
         }
+        // the cursor names a function from now on, wherever the list moves it
+        const moved = switch (key) {
+            .up, .down, .page_up, .page_down, .home, .end => true,
+            else => false,
+        };
+        if (moved and !ui.in_lines and !ui.in_tree) ui.followSelection(true);
         return true;
+    }
+
+    /// Puts the cursor back on the selected function after the list was
+    /// reordered, or after the cursor moved (`moved`), selects what it's on.
+    fn followSelection(ui: *Ui, moved: bool) void {
+        const order = ui.m.order.items;
+        if (order.len == 0) return;
+        if (!moved) if (ui.sel_func) |f| {
+            if (std.mem.indexOfScalar(u32, order, f)) |i| {
+                ui.sel = i;
+                return;
+            }
+        };
+        ui.sel = @min(ui.sel, order.len - 1);
+        ui.sel_func = order[ui.sel];
     }
 
     /// Switch to the line view of `f`, counting it exactly.
@@ -1127,9 +1203,10 @@ const Ui = struct {
     fn renderFuncs(ui: *Ui, gpa: Allocator, out: *std.ArrayList(u8), rows: usize, w: usize) !void {
         const s = ui.m.s;
         const m = &ui.m;
-        var help: [200]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " sorted by {s} (s)   enter: exact line counts   c: callers/callees   q: quit   {s}", .{
+        var help: [512]u8 = undefined;
+        const hl = std.fmt.bufPrint(&help, " sorted by {s} (s)   {s}   enter: exact line counts   c: callers/callees   q: quit   {s}", .{
             m.sort.label(),
+            if (m.frozen) "ORDER FROZEN (p)" else "p: freeze order",
             ui.status,
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
@@ -1284,7 +1361,7 @@ const Ui = struct {
         var args_buf: [512]u8 = undefined;
         const dataflow_on = Session.load(&s.dataflow_current) != 0;
         const dataflow_state = if (dataflow_on) "on" else if (Session.load(&s.dataflow_request) != 0) "starting..." else "off";
-        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   v: dataflow {s}   d: disassembly   b/esc: back", .{
+        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} basic blocks   v: dataflow {s}   d: disassembly   b/esc: back", .{
             s.funcName(fi), s.filePath(f.file), f.first_line, f.last_line, view.instrumentedBlocks(s, fi), dataflow_state,
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
@@ -1366,6 +1443,7 @@ fn interactive(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
     if (c.isatty(0) == 0 or c.isatty(1) == 0) die("the interactive view needs a terminal; use --dump for a report", .{});
     var ui: Ui = .{ .m = .{ .s = s, .last_t = now() }, .io = io };
     try ui.m.update(gpa, null);
+    ui.followSelection(false);
     if (a.focus) |name| {
         const fi = view.focusByName(s, io, name, 2000) catch |err| switch (err) {
             error.NotFound => die("no function named '{s}' in the target (yet?)", .{name}),
@@ -1394,6 +1472,7 @@ fn interactive(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         }
         if (now() - last_update >= 0.25) {
             try ui.m.update(gpa, null);
+            ui.followSelection(false);
             last_update = now();
         }
         try ui.render(gpa, &out);
