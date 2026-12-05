@@ -6,6 +6,8 @@ Works on Linux x86_64 with binaries built with debug info (`-g`).
 
 https://user-images.githubusercontent.com/1291012/220166020-2725b953-20f5-48e9-a0b6-cec334201072.mp4
 
+![bxtop zoomed into a function: exact executions per line, loop trip counts and branch outcomes, and with dataflow on, its arguments, divisor, load strides and working set](docs/bxtop-dataflow.png)
+
 ### building
 
 Requirements:
@@ -76,6 +78,10 @@ where lines are a rough guide). `v` turns on dataflow profiling for it (below).
 `b`/`esc` goes back (and stops
 counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
 
+![bxtop's function list: share of recent, total and inclusive samples, with inlined functions named after where they were inlined](docs/bxtop-functions.png)
+
+![bxtop's disassembly view of an -O2 function: executions per instruction under their source lines, a loop's iterations per entry and how often each branch is taken](docs/bxtop-disasm.png)
+
 `bxtop --dump [--focus NAME [--disasm] [--dataflow] [--ab LIB.so:FN]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
 prints the same tables once,
 for scripts.
@@ -90,8 +96,15 @@ follow whatever bxtop has focused.
 
 ```
 cc -g -O2 -pthread examples/hotspots.c -o hotspots
-drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
-./zig-out/bin/bxtop                                   # pick `heavy`, press enter
+./zig-out/bin/bx run ./hotspots 4 60     # 4 threads, 60 seconds: pick `heavy`, press enter
+```
+
+and `examples/dataflow.c` walks memory sequentially, with a stride, and at random (the
+screenshot at the top):
+
+```
+cc -g -O2 -pthread examples/dataflow.c -o dataflow
+./zig-out/bin/bx run --focus walk --dataflow ./dataflow 60
 ```
 
 ### how it works
