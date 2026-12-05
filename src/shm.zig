@@ -196,7 +196,7 @@ pub const Session = extern struct {
     /// incremented by the client thread while the process is alive
     heartbeat: u64,
     exited: u32,
-    /// when the client started (DynamoRIO milliseconds since the epoch)
+    /// when the client started: dr_get_milliseconds(), counted from 1601 (see unixStartedMs)
     started_ms: u64,
     sample_period_ms: u32,
 
@@ -405,6 +405,12 @@ pub const Session = extern struct {
 
     pub fn requestDataflow(s: *Session, on: bool) void {
         store(&s.dataflow_request, @intFromBool(on));
+    }
+
+    /// When the client started, in milliseconds since 1970 (DynamoRIO's clock
+    /// counts from 1601, like Windows).
+    pub fn unixStartedMs(s: *const Session) u64 {
+        return s.started_ms -| 11_644_473_600_000;
     }
 
     pub fn currentFocus(s: *const Session) ?u32 {

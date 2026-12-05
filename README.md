@@ -24,14 +24,36 @@ zig build -Ddynamorio=/path/to/DynamoRIO-Linux-11.3.0
 ```
 
 `-Ddynamorio` can also be supplied by setting `DYNAMORIO_HOME`. Without it, only the viewers are built
-(`zig build tui` builds just the terminal viewer). Run the unit tests with `zig build test`.
+(`zig build tui` builds just the terminal tools, `bx` and `bxtop`). Run the unit tests with `zig build test`.
 
 DynamoRIO only supports glibc, so the client (`libbx.so`) is always built for glibc;
 the target program must be a glibc program too.
 
 ### usage
 
-Run the program under the client, then attach a viewer to it at any time:
+The `bx` command does everything from one terminal:
+
+```
+bx run ./program args          # start it under the client and open the live view
+bx run --focus FN ./program    # ... zoomed into FN
+bx run -d ./program args       # only start it (in the background)
+bx ls                          # running sessions
+bx top                         # the live view again (bxtop)
+bx report                      # hottest functions, printed once
+bx focus FN [--disasm] [--dataflow]
+bx callers FN / bx callees FN
+bx ab FN ./fast.so:fn_fast     # live A/B, see below
+bx stop                        # end the program
+```
+
+`bx run` starts the program in a session of its own with its output in
+`/tmp/bx-PROGRAM-PID.log`, so it keeps running when you quit the view or the ssh
+connection drops: come back with `bx top`. If the view is zoomed into a function when
+it goes away, counting stops too. `bx` finds `drrun` through `$BX_DRRUN`,
+`$DYNAMORIO_HOME`, the `-Ddynamorio` it was built with, or `$PATH`, and `libbx.so` in
+`../lib` next to itself (or `$BX_CLIENT`). `bx help` lists every option.
+
+The same by hand: run the program under the client, then attach a viewer to it at any time:
 
 ```
 drrun -c zig-out/lib/libbx.so [-sample_ms N] [function] -- path/to/executable [args]

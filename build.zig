@@ -88,9 +88,35 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cfg", .module = viewer_cfg },
         },
     });
-    const tui = b.addExecutable(.{ .name = "bxtop", .root_module = tui_mod });
+    const tui = b.addExecutable(.{ .name = "bxtop", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bxtop.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "tui", .module = tui_mod }},
+    }) });
     b.installArtifact(tui);
-    b.step("tui", "Build only bxtop").dependOn(&b.addInstallArtifact(tui, .{}).step);
+
+    // bx: command line front end (starts programs under the client, reports)
+    const bx_options = b.addOptions();
+    // where to find drrun when neither BX_DRRUN nor DYNAMORIO_HOME is set
+    bx_options.addOption(?[]const u8, "dynamorio", dynamorio_path);
+    const bx = b.addExecutable(.{ .name = "bx", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bx.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "tui", .module = tui_mod },
+            .{ .name = "shm", .module = viewer_shm },
+            .{ .name = "c", .module = translateC(b, "src/c/bx.h", target, optimize).createModule() },
+            .{ .name = "build_options", .module = bx_options.createModule() },
+        },
+    }) });
+    b.installArtifact(bx);
+
+    const tui_step = b.step("tui", "Build only the terminal tools (bxtop, bx)");
+    tui_step.dependOn(&b.addInstallArtifact(tui, .{}).step);
+    tui_step.dependOn(&b.addInstallArtifact(bx, .{}).step);
 
     // bxgui: raylib viewer
     const raylib_c = translateC(b, "src/c/raylib_shim.h", target, optimize);

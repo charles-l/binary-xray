@@ -13,15 +13,17 @@ const Session = shm.Session;
 const Allocator = std.mem.Allocator;
 
 const usage =
-    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm] [--dataflow] [--ab LIB.so:FN]]
-    \\                            [--callers|--callees FUNCTION]
-    \\                            [--wait SECONDS] [-n ROWS]]
+    \\usage: bxtop [-p PID] [--focus FUNCTION [--dataflow]]
+    \\       bxtop [-p PID] --dump [--focus FUNCTION [--disasm] [--dataflow] [--ab LIB.so:FN]]
+    \\                             [--callers|--callees FUNCTION] [--wait SECONDS] [-n ROWS]
     \\
     \\Attaches to the newest running `drrun -c libbx.so` session (or PID's).
+    \\See also `bx`, which also starts programs under the client.
     \\
     \\  -p PID          attach to this process's session
     \\  --dump          print a report instead of the interactive view
-    \\  --focus NAME    (with --dump) count NAME's lines exactly before reporting
+    \\  --focus NAME    count NAME's lines exactly: open the view on it, or
+    \\                  (with --dump) before reporting
     \\  --wait SECONDS  (with --dump) how long to measure for (default 1)
     \\  -n ROWS         (with --dump) how many functions to list (default 20)
     \\  --disasm        (with --focus) also print its annotated disassembly
@@ -37,9 +39,12 @@ const usage =
     \\
 ;
 
-const Args = struct {
+pub const Tree = struct { name: []const u8, dir: view.Direction };
+
+pub const Args = struct {
     pid: ?u32 = null,
     dump: bool = false,
+    /// count it exactly: before the report (--dump), or open the view on it
     focus: ?[]const u8 = null,
     wait_s: f64 = 1,
     rows: usize = 20,
@@ -47,18 +52,20 @@ const Args = struct {
     dataflow: bool = false,
     /// LIB:SYMBOL to A/B against the focused function
     ab: ?[]const u8 = null,
-    tree: ?struct { name: []const u8, dir: view.Direction } = null,
+    tree: ?Tree = null,
 };
 
-fn die(comptime fmt: []const u8, args: anytype) noreturn {
-    std.debug.print("bxtop: " ++ fmt ++ "\n", args);
+/// What error messages start with (the bx command sets its own name).
+pub var prog: []const u8 = "bxtop";
+
+pub fn die(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("{s}: " ++ fmt ++ "\n", .{prog} ++ args);
     std.process.exit(1);
 }
 
-fn parseArgs(init: std.process.Init) Args {
+/// Parses bxtop's arguments from `it`, past the program name.
+pub fn parseArgs(it: anytype) Args {
     var a: Args = .{};
-    var it = init.minimal.args.iterate();
-    _ = it.next();
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             std.debug.print("{s}", .{usage});
@@ -89,7 +96,7 @@ fn parseArgs(init: std.process.Init) Args {
             die("unknown argument: {s}\n\n{s}", .{ arg, usage });
         }
     }
-    if (a.focus != null and !a.dump) die("--focus is only for --dump; in the interactive view press enter on a function", .{});
+    if (!a.dump and (a.ab != null or a.tree != null or a.disasm)) die("--ab, --disasm, --callers and --callees are for --dump", .{});
     return a;
 }
 
@@ -562,7 +569,7 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         Session.load(&s.dropped_samples),
         s.sample_period_ms,
     });
-    try out.print(gpa, "{s:>7} {s:>7} {s:>7} {s:>9}  {s:<32} {s}\n", .{ "RECENT", "TOTAL", "INCL", "SAMPLES", "FUNCTION", "LOCATION" });
+    if (a.rows > 0) try out.print(gpa, "{s:>7} {s:>7} {s:>7} {s:>9}  {s:<32} {s}\n", .{ "RECENT", "TOTAL", "INCL", "SAMPLES", "FUNCTION", "LOCATION" });
     for (m.order.items[0..@min(a.rows, m.order.items.len)]) |i| {
         const f = &s.funcs[i];
         var loc_buf: [256]u8 = undefined;
@@ -1280,10 +1287,30 @@ const Ui = struct {
     }
 };
 
-fn interactive(gpa: Allocator, io: std.Io, s: *Session) !void {
+var quit_signal: std.atomic.Value(bool) = .init(false);
+
+fn onQuitSignal(_: std.posix.SIG) callconv(.c) void {
+    quit_signal.store(true, .monotonic);
+}
+
+fn interactive(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
     if (c.isatty(0) == 0 or c.isatty(1) == 0) die("the interactive view needs a terminal; use --dump for a report", .{});
     var ui: Ui = .{ .m = .{ .s = s, .last_t = now() }, .io = io };
     try ui.m.update(gpa, null);
+    if (a.focus) |name| {
+        const fi = view.focusByName(s, io, name, 2000) catch |err| switch (err) {
+            error.NotFound => die("no function named '{s}' in the target (yet?)", .{name}),
+            else => die("the client didn't answer the focus request (is the process still running?)", .{}),
+        };
+        ui.zoomInto(fi);
+        if (a.dataflow) s.requestDataflow(true);
+    }
+
+    // a dropped ssh connection (SIGHUP) or a kill: stop counting on the way
+    // out, or the program keeps paying for it with no one watching
+    const sa: std.posix.Sigaction = .{ .handler = .{ .handler = onQuitSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.HUP, &sa, null);
+    std.posix.sigaction(.TERM, &sa, null);
 
     enterRaw();
     defer leaveRaw();
@@ -1292,6 +1319,10 @@ fn interactive(gpa: Allocator, io: std.Io, s: *Session) !void {
     var keys: [32]Key = undefined;
     var last_update = now();
     while (true) {
+        if (quit_signal.load(.monotonic)) {
+            if (ui.in_lines) s.requestFocus(null);
+            return;
+        }
         if (now() - last_update >= 0.25) {
             try ui.m.update(gpa, null);
             last_update = now();
@@ -1301,6 +1332,7 @@ fn interactive(gpa: Allocator, io: std.Io, s: *Session) !void {
 
         var pfd: c.struct_pollfd = .{ .fd = 0, .events = c.POLLIN, .revents = 0 };
         _ = c.poll(&pfd, 1, 250);
+        if (pfd.revents & (c.POLLHUP | c.POLLERR | c.POLLNVAL) != 0) quit_signal.store(true, .monotonic);
         if (pfd.revents & c.POLLIN != 0) {
             const page = termSize().rows -| 4;
             for (readKeys(&keys)) |k| {
@@ -1313,14 +1345,14 @@ fn interactive(gpa: Allocator, io: std.Io, s: *Session) !void {
     }
 }
 
-pub fn main(init: std.process.Init) !void {
-    // everything lives as long as the process
-    const gpa = init.arena.allocator();
-    g_io = init.io;
-    const a = parseArgs(init);
+/// Attaches to the session (`a.pid`'s or the newest) and shows it: the
+/// interactive view, or with `a.dump` a report on stdout.
+/// `gpa` should be an arena: allocations live as long as the process.
+pub fn run(gpa: Allocator, io: std.Io, a: Args) !void {
+    g_io = io;
     const s = view.attach(a.pid) catch |err| die("{s}", .{view.attachErrorMessage(err)});
     defer shm.unmap(s);
-    if (a.dump) try dump(gpa, init.io, s, a) else try interactive(gpa, init.io, s);
+    if (a.dump) try dump(gpa, io, s, a) else try interactive(gpa, io, s, a);
 }
 
 /// "dir/lib.so:fn" → "lib.so:fn"
