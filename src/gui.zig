@@ -1,132 +1,150 @@
+//! bxgui: shows the source of the focused function with lines lit up by how
+//! often they are executing right now.
+//!
+//!   bxgui [-p PID] [function]
+//!
+//! With a function name, asks the client to count that function exactly;
+//! otherwise follows whatever bxtop has focused.
 const std = @import("std");
-const shm = @import("shm.zig");
+const shm = @import("shm");
+const view = @import("view");
+const rl = @import("raylib");
 
-const rl = @cImport({
-    @cInclude("raylib.h");
-    @cInclude("raygui.h");
-});
+const Session = shm.Session;
 
-var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{}){};
-const gpa = general_purpose_allocator.allocator();
-
-fn rebuild_bb_line_map(queue: *shm.Queue, map: *std.AutoHashMap(u64, std.ArrayList(u32))) !void {
-    for (queue.line_pairs.constSlice()) |p| {
-        if (map.contains(p.addr)) {
-            var l = map.getPtr(p.addr).?;
-            if (std.mem.indexOfScalar(u32, l.items, p.line) == null) {
-                try l.append(p.line);
-            }
-        } else {
-            var a = std.ArrayList(u32).init(gpa);
-            try a.append(p.line);
-            try map.put(p.addr, a);
-        }
-    }
+fn die(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("bxgui: " ++ fmt ++ "\n", args);
+    std.process.exit(1);
 }
 
-pub fn main() !void {
-    var queue = try shm.init_queue(false);
-    defer shm.deinit_queue(queue, false);
+pub fn main(init: std.process.Init) !void {
+    // everything lives as long as the process
+    const gpa = init.arena.allocator();
+    const io = init.io;
 
-    var last_end = queue.end;
-
-    std.debug.print("filename::: {s}\n", .{queue.filename.slice()});
-
-    var bb_line_map = std.AutoHashMap(u64, std.ArrayList(u32)).init(gpa);
-    try rebuild_bb_line_map(queue, &bb_line_map);
-
-    const window_width = 800;
-    const window_height = 800;
-
-    rl.InitWindow(window_width, window_height, "bxgui");
-    rl.SetWindowState(rl.FLAG_WINDOW_RESIZABLE);
-
-    var panel_scroll: rl.Vector2 = .{ .x = 0, .y = 0 };
-
-    const source_text = lbl: {
-        const file = try std.fs.openFileAbsolute(queue.filename.constSlice(), .{ .mode = .read_only });
-        defer file.close();
-
-        break :lbl try file.readToEndAllocOptions(gpa, 20000, null, 1, 0);
-    };
-
-    const newline = "\n";
-    const line_count = std.mem.count(u8, source_text, newline);
-
-    // character offsets of lines in text
-    const line_offsets = lbl: {
-        var line_offsets = try gpa.alloc(usize, line_count + 1);
-        line_offsets[0] = 0;
-        var i: usize = 0;
-        var j: usize = 1;
-        while (i < source_text.len) : (i += 1) {
-            if (std.mem.eql(u8, source_text[i .. i + newline.len], newline)) {
-                line_offsets[j] = i;
-                j += 1;
-            }
+    var pid: ?u32 = null;
+    var func_name: ?[]const u8 = null;
+    var it = init.minimal.args.iterate();
+    _ = it.next();
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "-p")) {
+            const v = it.next() orelse die("-p needs a pid", .{});
+            pid = std.fmt.parseInt(u32, v, 10) catch die("bad pid: {s}", .{v});
+        } else if (func_name == null and arg.len > 0 and arg[0] != '-') {
+            func_name = arg;
+        } else {
+            die("usage: bxgui [-p PID] [function]", .{});
         }
-        line_offsets[line_offsets.len - 1] = source_text.len;
-        break :lbl line_offsets;
-    };
+    }
 
-    var brightness = try gpa.alloc(u8, line_count);
+    const s = view.attach(pid) catch |err| die("{s}", .{view.attachErrorMessage(err)});
+    defer shm.unmap(s);
 
-    const font_size = 14;
-    var font = rl.LoadFontEx("font/iAWriterMonoS-Regular.ttf", font_size, null, 256);
-    const char_width = rl.MeasureTextEx(font, "AAAAAAAAAA", font_size, 1).x / 10;
+    if (func_name) |name| {
+        _ = view.focusByName(s, io, name, 2000) catch |err| switch (err) {
+            error.NotFound => die("no function named '{s}' in the target", .{name}),
+            else => die("the client didn't answer (is the process still running?)", .{}),
+        };
+    }
 
-    const text_size = rl.MeasureTextEx(font, source_text, font_size, 1);
-    var panel_content_rec: rl.Rectangle = .{ .x = 0, .y = 0, .width = text_size.x, .height = text_size.y };
-
-    const line_height = @floatToInt(i32, font_size * 1.5);
-
+    rl.SetConfigFlags(rl.FLAG_WINDOW_RESIZABLE);
+    rl.InitWindow(800, 800, "bxgui");
+    defer rl.CloseWindow();
     rl.SetTargetFPS(60);
 
+    const font_size = 14;
+    const font = rl.LoadFontEx("font/iAWriterMonoS-Regular.ttf", font_size, null, 256);
+    const char_width = rl.MeasureTextEx(font, "AAAAAAAAAA", font_size, 1).x / 10;
+    const line_height: f32 = @floor(font_size * 1.5);
+
+    var src: ?view.Source = null;
+    var src_file: u32 = shm.none;
+    var src_z: [:0]const u8 = "";
+    var text_size: rl.Vector2 = .{ .x = 0, .y = 0 };
+    var shown_func: ?u32 = null;
+
+    var exec: std.ArrayList(u64) = .empty;
+    var rates: view.Rates = .{};
+    var brightness: std.ArrayList(f32) = .empty;
+    var panel_scroll: rl.Vector2 = .{ .x = 0, .y = 0 };
+
     while (!rl.WindowShouldClose()) {
-        var panel_rec: rl.Rectangle = .{ .x = 0, .y = 0, .width = @intToFloat(f32, rl.GetScreenWidth()), .height = @intToFloat(f32, rl.GetScreenHeight()) };
-
-        while (queue.readNext()) |addr| {
-            if (!bb_line_map.contains(addr)) {
-                // HACK: rebuilding this table as needed
-                try rebuild_bb_line_map(queue, &bb_line_map);
-            }
-
-            if (bb_line_map.get(addr)) |lines| {
-                for (lines.items) |line| {
-                    brightness[line - 1] = 255;
+        const focus = s.currentFocus();
+        if (focus != shown_func) {
+            shown_func = focus;
+            rates.reset();
+            panel_scroll = .{ .x = 0, .y = 0 };
+        }
+        if (focus) |fi| {
+            const f = &s.funcs[fi];
+            if (f.file != src_file) {
+                if (src) |old| {
+                    old.deinit(gpa);
+                    gpa.free(src_z);
                 }
-            } else {
-                std.debug.print("bb: 0x{x} -> UNKNOWN\n", .{addr});
+                src = view.Source.load(gpa, io, s.filePath(f.file)) catch null;
+                src_file = f.file;
+                if (src) |sr| {
+                    src_z = try gpa.dupeSentinel(u8, sr.text, 0);
+                    text_size = rl.MeasureTextEx(font, src_z.ptr, font_size, 1);
+                    try brightness.resize(gpa, sr.lineCount());
+                    @memset(brightness.items, 0);
+                } else {
+                    src_z = "";
+                }
             }
-            last_end = queue.end;
+            try view.lineExecCounts(gpa, s, fi, &exec);
+            try rates.update(gpa, exec.items, rl.GetFrameTime(), 0.1);
+            var max_rate: f64 = 0;
+            for (rates.rate.items) |r| max_rate = @max(max_rate, r);
+            for (rates.rate.items, 0..) |r, k| {
+                const line = f.first_line + k;
+                if (line == 0 or line > brightness.items.len) continue;
+                const target: f32 = if (max_rate > 0) @floatCast(r / max_rate) else 0;
+                const b = &brightness.items[line - 1];
+                // light up immediately, fade out gently
+                b.* = if (target > b.*) target else b.* * 0.95 + target * 0.05;
+            }
         }
 
         rl.BeginDrawing();
         defer rl.EndDrawing();
-
         rl.ClearBackground(rl.BLACK);
 
-        var view = rl.GuiScrollPanel(panel_rec, null, panel_content_rec, &panel_scroll);
+        const panel_rec: rl.Rectangle = .{
+            .x = 0,
+            .y = 0,
+            .width = @floatFromInt(rl.GetScreenWidth()),
+            .height = @floatFromInt(rl.GetScreenHeight()),
+        };
 
-        rl.BeginScissorMode(@floatToInt(i32, view.x), @floatToInt(i32, view.y), @floatToInt(i32, view.width), @floatToInt(i32, view.height));
+        if (focus == null or src == null) {
+            const msg: [:0]const u8 = if (focus == null)
+                "no function focused: run `bxgui <function>` or pick one in bxtop"
+            else
+                "couldn't read the source file";
+            rl.DrawTextEx(font, msg.ptr, .{ .x = 10, .y = 10 }, font_size, 1, rl.RAYWHITE);
+            continue;
+        }
+
+        const content: rl.Rectangle = .{ .x = 0, .y = 0, .width = text_size.x + 10, .height = text_size.y + 10 };
+        const v = rl.GuiScrollPanel(panel_rec, null, content, &panel_scroll);
+        rl.BeginScissorMode(@intFromFloat(v.x), @intFromFloat(v.y), @intFromFloat(v.width), @intFromFloat(v.height));
         const bx = panel_rec.x + panel_scroll.x + 5;
         const by = panel_rec.y + panel_scroll.y + 5;
 
-        for (brightness) |*b, i| {
-            if (b.* > 0) {
-                b.* -= 5;
-                const chars = @intToFloat(f32, line_offsets[i + 1] - line_offsets[i]);
-                rl.DrawRectangle(
-                    @floatToInt(i32, bx),
-                    @floatToInt(i32, by + @intToFloat(f32, line_height) * @intToFloat(f32, i) - 3),
-                    @floatToInt(i32, chars * char_width),
-                    line_height,
-                    rl.Fade(rl.BLUE, @intToFloat(f32, b.*) / 255),
-                );
-            }
+        for (brightness.items, 0..) |b, i| {
+            if (b <= 0.01) continue;
+            const chars: f32 = @floatFromInt(@max(src.?.line(i + 1).len, 1));
+            rl.DrawRectangle(
+                @intFromFloat(bx),
+                @intFromFloat(by + line_height * @as(f32, @floatFromInt(i)) - 3),
+                @intFromFloat(chars * char_width),
+                @intFromFloat(line_height),
+                rl.Fade(rl.BLUE, b),
+            );
         }
-
-        rl.DrawTextEx(font, source_text, .{ .x = bx, .y = by }, font_size, 1, rl.BLACK);
+        rl.DrawTextEx(font, src_z.ptr, .{ .x = bx, .y = by }, font_size, 1, rl.BLACK);
         rl.EndScissorMode();
     }
 }

@@ -1,0 +1,198 @@
+//! Viewer-side helpers shared by bxtop and bxgui: attaching to a session and
+//! turning its raw counters into per-function and per-line statistics.
+const std = @import("std");
+const shm = @import("shm");
+const Session = shm.Session;
+
+pub const AttachError = error{ NoSession, NoSuchSession, IncompatibleSession, FailedToMMAP };
+
+/// Attach to the session of `pid`, or the newest live one.
+pub fn attach(pid: ?u32) AttachError!*Session {
+    const p = pid orelse shm.findSession() orelse return error.NoSession;
+    return shm.open(p) catch |err| switch (err) {
+        error.NoSuchSession => error.NoSuchSession,
+        error.IncompatibleSession => error.IncompatibleSession,
+        else => error.FailedToMMAP,
+    };
+}
+
+pub fn attachErrorMessage(err: AttachError) []const u8 {
+    return switch (err) {
+        error.NoSession => "no running bx session found. Start a program with: drrun -c zig-out/lib/libbx.so -- <program>",
+        error.NoSuchSession => "no bx session for that pid",
+        error.IncompatibleSession => "session was created by an incompatible libbx.so version",
+        error.FailedToMMAP => "couldn't map the session",
+    };
+}
+
+/// Smoothed per-second rates from monotonically increasing counters.
+pub const Rates = struct {
+    prev: std.ArrayList(u64) = .empty,
+    rate: std.ArrayList(f64) = .empty,
+
+    /// `alpha` = weight of the newest interval.
+    pub fn update(r: *Rates, gpa: std.mem.Allocator, counts: []const u64, dt_s: f64, alpha: f64) !void {
+        while (r.prev.items.len < counts.len) {
+            // new entries start from their current value, i.e. no burst on first sight
+            try r.prev.append(gpa, counts[r.prev.items.len]);
+            try r.rate.append(gpa, 0);
+        }
+        if (dt_s <= 0) return;
+        for (counts, 0..) |n, i| {
+            const delta: f64 = @floatFromInt(n -| r.prev.items[i]);
+            r.rate.items[i] = r.rate.items[i] * (1 - alpha) + (delta / dt_s) * alpha;
+            r.prev.items[i] = n;
+        }
+    }
+
+    pub fn reset(r: *Rates) void {
+        r.prev.clearRetainingCapacity();
+        r.rate.clearRetainingCapacity();
+    }
+};
+
+/// Current sample count of every published function.
+pub fn funcSamples(gpa: std.mem.Allocator, s: *const Session, out: *std.ArrayList(u64)) !void {
+    out.clearRetainingCapacity();
+    for (s.publishedFuncs()) |*f| try out.append(gpa, Session.load(&f.samples));
+}
+
+/// Exact execution counts of the source lines of `func`, from its
+/// instrumented basic blocks. `out[i]` is the count for line `first_line + i`.
+/// A line runs as often as the hottest block containing one of its statement
+/// starts (a `for` line has several: init, condition, increment).
+pub fn lineExecCounts(gpa: std.mem.Allocator, s: *const Session, func: u32, out: *std.ArrayList(u64)) !void {
+    const f = &s.funcs[func];
+    out.clearRetainingCapacity();
+    if (f.file == shm.none or f.last_line < f.first_line) return;
+    try out.appendNTimes(gpa, 0, f.last_line - f.first_line + 1);
+    const n = @min(Session.load(&s.n_bb_lines), shm.max_bb_lines);
+    for (s.bb_lines[0..n]) |bl| {
+        if (bl.file != f.file or bl.line < f.first_line or bl.line > f.last_line) continue;
+        if (s.bbs[bl.bb].func != func) continue;
+        const slot = &out.items[bl.line - f.first_line];
+        slot.* = @max(slot.*, Session.load(&s.bb_counts[bl.bb]));
+    }
+}
+
+/// Number of blocks instrumented for `func`.
+pub fn instrumentedBlocks(s: *const Session, func: u32) usize {
+    var n: usize = 0;
+    for (s.bbs[0..@min(Session.load(&s.n_bbs), shm.max_bbs)]) |bb| {
+        if (bb.func == func) n += 1;
+    }
+    return n;
+}
+
+pub fn lineSampleCounts(gpa: std.mem.Allocator, s: *const Session, func: u32, out: *std.ArrayList(u64)) !void {
+    const f = &s.funcs[func];
+    out.clearRetainingCapacity();
+    if (f.file == shm.none or f.last_line < f.first_line) return;
+    var line = f.first_line;
+    while (line <= f.last_line) : (line += 1) try out.append(gpa, s.lineSamples(f.file, line));
+}
+
+/// Index of the published function called `name`, if any.
+pub fn findFunc(s: *const Session, name: []const u8) ?u32 {
+    for (s.publishedFuncs(), 0..) |*f, i| {
+        if (std.mem.eql(u8, shm.cstr(&f.name), name)) return @intCast(i);
+    }
+    return null;
+}
+
+pub const Source = struct {
+    text: []const u8,
+    /// byte offset of the start of each line (0-based line index)
+    line_starts: []const usize,
+
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Source {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+        var starts: std.ArrayList(usize) = .empty;
+        try starts.append(gpa, 0);
+        for (text, 0..) |ch, i| if (ch == '\n') try starts.append(gpa, i + 1);
+        return .{ .text = text, .line_starts = try starts.toOwnedSlice(gpa) };
+    }
+
+    pub fn lineCount(src: Source) usize {
+        return src.line_starts.len;
+    }
+
+    /// 1-based line, without the newline; "" past the end
+    pub fn line(src: Source, n: usize) []const u8 {
+        if (n == 0 or n > src.line_starts.len) return "";
+        const start = src.line_starts[n - 1];
+        const end = if (n < src.line_starts.len) src.line_starts[n] - 1 else src.text.len;
+        if (start > end) return "";
+        return std.mem.trimEnd(u8, src.text[start..end], "\r");
+    }
+
+    pub fn deinit(src: Source, gpa: std.mem.Allocator) void {
+        gpa.free(src.text);
+        gpa.free(src.line_starts);
+    }
+};
+
+/// Wait (polling) for the client to resolve a focus-by-name request.
+pub fn focusByName(s: *Session, io: std.Io, name: []const u8, timeout_ms: u32) !u32 {
+    const seq = s.requestFocusByName(name);
+    var waited: u32 = 0;
+    while (Session.load(&s.focus_name_ack) != seq) : (waited += 10) {
+        if (waited >= timeout_ms or Session.load(&s.exited) != 0) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    if (Session.load(&s.focus_name_found) == 0) return error.NotFound;
+    return (Session.load(&s.focus_request)) -| 1;
+}
+
+test "rates" {
+    const gpa = std.testing.allocator;
+    var r: Rates = .{};
+    defer {
+        r.prev.deinit(gpa);
+        r.rate.deinit(gpa);
+    }
+    try r.update(gpa, &.{ 10, 0 }, 1, 1);
+    try std.testing.expectEqual(@as(f64, 0), r.rate.items[0]);
+    try r.update(gpa, &.{ 30, 5 }, 2, 1);
+    try std.testing.expectEqual(@as(f64, 10), r.rate.items[0]);
+    try std.testing.expectEqual(@as(f64, 2.5), r.rate.items[1]);
+}
+
+test "source lines" {
+    const gpa = std.testing.allocator;
+    var starts = [_]usize{ 0, 4, 8 };
+    const src: Source = .{ .text = "abc\ndef\nghi", .line_starts = &starts };
+    try std.testing.expectEqualStrings("abc", src.line(1));
+    try std.testing.expectEqualStrings("ghi", src.line(3));
+    try std.testing.expectEqualStrings("", src.line(4));
+    _ = gpa;
+}
+
+test "line exec counts" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    s.* = std.mem.zeroes(Session);
+    s.n_funcs = 2;
+    s.funcs[0].file = 0;
+    s.funcs[0].first_line = 10;
+    s.funcs[0].last_line = 12;
+    s.n_bbs = 3;
+    s.bbs[0] = .{ .start = 1, .func = 0 };
+    s.bbs[1] = .{ .start = 2, .func = 0 };
+    s.bbs[2] = .{ .start = 3, .func = 1 };
+    s.bb_counts[0] = 5;
+    s.bb_counts[1] = 7;
+    s.bb_counts[2] = 100;
+    s.n_bb_lines = 4;
+    s.bb_lines[0] = .{ .bb = 0, .file = 0, .line = 10 };
+    s.bb_lines[1] = .{ .bb = 0, .file = 0, .line = 11 };
+    s.bb_lines[2] = .{ .bb = 1, .file = 0, .line = 11 };
+    s.bb_lines[3] = .{ .bb = 2, .file = 0, .line = 12 }; // other function
+
+    var out: std.ArrayList(u64) = .empty;
+    defer out.deinit(gpa);
+    try lineExecCounts(gpa, s, 0, &out);
+    try std.testing.expectEqualSlices(u64, &.{ 5, 7, 0 }, out.items);
+    try std.testing.expectEqual(@as(usize, 2), instrumentedBlocks(s, 0));
+}

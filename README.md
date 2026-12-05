@@ -2,38 +2,75 @@
 
 Peek inside a binary to see which lines are executing in realtime.
 
-Works on Linux with binaries built in debug mode.
+Works on Linux x86_64 with binaries built with debug info (`-g`).
 
 https://user-images.githubusercontent.com/1291012/220166020-2725b953-20f5-48e9-a0b6-cec334201072.mp4
 
 ### building
-Install dependencies
-```
-apt install binutils-dev
-```
 
-Clone and build dynamorio. More instructions on [their website](https://dynamorio.org/page_building.html).
-```
-git clone --recursive https://github.com/DynamoRIO/dynamorio.git
-cd dynamorio && mkdir build && cd build
-cmake ..
-make -j
-```
+Requirements:
 
-Build `bx`.
+* [Zig 0.17](https://ziglang.org/download/)
+* [DynamoRIO](https://github.com/DynamoRIO/dynamorio/releases): a release package is enough
+  (or a source build directory)
+* X11/OpenGL development headers for the GUI (e.g. `apt install libx11-dev libxrandr-dev
+  libxinerama-dev libxcursor-dev libxi-dev libgl-dev`). Pass `-Dx11-sysroot=<prefix>` if
+  they live in `<prefix>/usr/include` instead of the system include path.
+
 ```
-git clone https://github.com/charles-l/binary-xray
+git clone --recursive https://github.com/charles-l/binary-xray
 cd binary-xray
-zig build -Ddynamorio-build=/path/to/dynamorio/build/
+zig build -Ddynamorio=/path/to/DynamoRIO-Linux-11.3.0
 ```
+
+`-Ddynamorio` can also be supplied by setting `DYNAMORIO_HOME`. Without it, only the viewers are built
+(`zig build tui` builds just the terminal viewer). Run the unit tests with `zig build test`.
+
+DynamoRIO only supports glibc, so the client (`libbx.so`) is always built for glibc;
+the target program must be a glibc program too.
 
 ### usage
 
-```
-# instrument the binary
-drrun -c zig-out/lib/libbx.so function_to_instrument -- path/to/executable
+Run the program under the client, then attach a viewer to it at any time:
 
-# open the gui to observe which lines are executing
-./zig-out/bin/bxgui
+```
+drrun -c zig-out/lib/libbx.so [-sample_ms N] [function] -- path/to/executable [args]
+
+./zig-out/bin/bxtop             # terminal viewer
+./zig-out/bin/bxgui [function]  # source view (run from the repo root, it loads font/)
 ```
 
+Viewers attach to the newest running session (`-p PID` picks one). Each instrumented
+process publishes a session at `/dev/shm/bx.<pid>`.
+
+**bxtop** lists functions by their share of CPU samples, recent and total. Select one
+with `↑`/`↓` (or `j`/`k`) and press `enter` to zoom in: from then on every basic block
+of that function is counted exactly, and bxtop shows per-line executions per second,
+total executions and samples next to the source. `b`/`esc` goes back (and stops
+counting), `s` toggles sorting by recent or total samples, `q` quits.
+
+`bxtop --dump [--focus NAME] [--wait SECONDS] [-n ROWS]` prints the same tables once,
+for scripts.
+
+**bxgui** shows the source file of the focused function with lines lit up by how often
+they execute. Give it a function name to focus that function, or leave it out to
+follow whatever bxtop has focused.
+
+### example
+
+`examples/hotspots.c` runs three functions of roughly 8:2:1 cost on several threads:
+
+```
+cc -g -O2 -pthread examples/hotspots.c -o hotspots
+drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
+./zig-out/bin/bxtop                                   # pick `heavy`, press enter
+```
+
+### how it works
+
+* **Sampling, always on:** every `-sample_ms` (default 1ms) records which basic block each thread is in; 
+  the client thread maps blocks to functions and lines using the binary's symbols and line tables (drsyms),
+  covering every module. 
+* **Exact counts, for one function at a time:** focusing a function uses DynamoRIO to inject inline 
+  counter increment instrumentation in all basic blocks of the function. A line's count is that of 
+  the hottest block containing one of its statements, as in gcov.

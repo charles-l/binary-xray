@@ -1,83 +1,342 @@
-/// Data that's placed in shared memory (uses shm_open/mmap).
-const c = @cImport({
-    @cInclude("sys/mman.h");
-    @cInclude("sys/stat.h");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("pthread.h");
-});
-
+//! Shared-memory session published by the DynamoRIO client (libbx.so) and read
+//! by the viewers (bxtop, bxgui).
+//!
+//! One session per instrumented process, at /dev/shm/bx.<pid>. Everything is
+//! append-only tables of counters: the client writes, viewers sample whenever
+//! they like. The layout uses extern structs and explicit atomics only, since
+//! the client (glibc) and viewers (native libc) are separate compilations.
+//!
+//! Writers:
+//!  * client thread: modules, files, funcs, line_samples, sample totals, focus_current
+//!  * client thread, as blocks of the focused function get built: bbs, bb_lines
+//!  * client thread, summing per-thread block counters: bb_counts
+//!  * viewers: focus_request, focus_name/focus_name_seq
 const std = @import("std");
+const c = @import("c");
 
-pub const Queue = struct {
-    const AddrLinePair = struct {
-        addr: u64,
-        line: u32,
-    };
-    const capacity = 2048;
-    const max_lines = 4096;
+pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
+pub const version: u32 = 3;
 
-    filename: std.BoundedArray(u8, 512),
-    line_pairs: std.BoundedArray(AddrLinePair, max_lines),
+pub const max_modules = 256;
+pub const max_files = 4096;
+pub const max_funcs = 32768;
+pub const max_line_slots = 1 << 16; // power of two (open addressing)
+pub const max_bbs = 1 << 16;
+pub const max_bb_lines = 1 << 18;
+pub const path_len = 256;
+pub const name_len = 120;
 
-    // https://www.bo-yang.net/2016/07/27/shared-memory-ring-buffer
-    //lock: c.pthread_mutex_t,
-    //begin: usize,
+pub const none: u32 = std.math.maxInt(u32);
 
-    end: std.atomic.Atomic(usize),
-    read: std.atomic.Atomic(usize),
+pub const Module = extern struct {
+    base: u64,
+    end: u64,
+    path: [path_len]u8,
+};
 
-    bb_queue: [capacity]u64,
+pub const File = extern struct {
+    path: [path_len]u8,
+};
 
-    pub fn add(self: *@This(), addr: u64) !void {
-        const e = self.end.load(.SeqCst);
-        self.bb_queue[e] = addr;
-        self.end.store((e + 1) % self.bb_queue.len, .SeqCst);
+pub const Func = extern struct {
+    /// absolute runtime addresses, [start, end)
+    start: u64,
+    end: u64,
+    /// PC samples attributed to this function (atomic)
+    samples: u64,
+    module: u32,
+    /// index into `files`, or `none`
+    file: u32,
+    /// source line range covered by the function's line table (0 if unknown)
+    first_line: u32,
+    last_line: u32,
+    name: [name_len]u8,
+};
 
-        if (self.end.load(.SeqCst) == self.read.load(.SeqCst)) {
-            return error.OverranRead;
-        }
+pub const LineSlot = extern struct {
+    /// (file << 32) | line; 0 means empty
+    key: u64,
+    samples: u64,
+};
+
+pub const Bb = extern struct {
+    start: u64,
+    func: u32,
+    _pad: u32 = 0,
+};
+
+pub const BbLine = extern struct {
+    bb: u32,
+    file: u32,
+    line: u32,
+};
+
+pub const Session = extern struct {
+    magic: u64,
+    version: u32,
+    pid: u32,
+    /// incremented by the client thread while the process is alive
+    heartbeat: u64,
+    exited: u32,
+    /// when the client started (DynamoRIO milliseconds since the epoch)
+    started_ms: u64,
+    sample_period_ms: u32,
+
+    /// all PC samples taken
+    total_samples: u64,
+    /// samples that landed in application code (the code cache)
+    app_samples: u64,
+    /// samples in DynamoRIO itself, this client, or code flushed meanwhile
+    other_samples: u64,
+    /// samples lost because the client thread fell behind
+    dropped_samples: u64,
+
+    /// viewer → client: function index + 1 to count exactly, 0 for none
+    focus_request: u32,
+    /// client → viewer: the focus currently applied
+    focus_current: u32,
+    /// viewer → client: focus a function by symbol name (bump seq after writing name)
+    focus_name_seq: u32,
+    /// client → viewer: last name request handled, and whether it resolved
+    focus_name_ack: u32,
+    focus_name_found: u32,
+    focus_name: [name_len]u8,
+
+    n_modules: u32,
+    n_files: u32,
+    n_funcs: u32,
+    n_bbs: u32,
+    n_bb_lines: u32,
+
+    modules: [max_modules]Module,
+    files: [max_files]File,
+    funcs: [max_funcs]Func,
+    line_samples: [max_line_slots]LineSlot,
+    bbs: [max_bbs]Bb,
+    /// execution counts per basic block, bumped inline by instrumented code
+    bb_counts: [max_bbs]u64 align(64),
+    bb_lines: [max_bb_lines]BbLine,
+
+    // ---- atomic helpers ----
+
+    pub fn load(p: anytype) @TypeOf(p.*) {
+        return @atomicLoad(@TypeOf(p.*), p, .acquire);
     }
 
-    pub fn readNext(self: *@This()) ?u64 {
-        const r = self.read.load(.SeqCst);
-        const next = (r + 1) % self.bb_queue.len;
+    pub fn store(p: anytype, v: @TypeOf(p.*)) void {
+        @atomicStore(@TypeOf(p.*), p, v, .release);
+    }
 
-        if (next == self.end.load(.SeqCst)) {
-            return null;
-        } else {
-            self.read.store(next, .SeqCst);
-            return self.bb_queue[next];
+    pub fn add(p: anytype, v: @TypeOf(p.*)) void {
+        _ = @atomicRmw(@TypeOf(p.*), p, .Add, v, .monotonic);
+    }
+
+    // ---- line sample table ----
+
+    fn lineKey(file: u32, line: u32) u64 {
+        return (@as(u64, file) << 32) | line;
+    }
+
+    fn lineHash(key: u64) usize {
+        return @intCast((key *% 0x9E3779B97F4A7C15) >> (64 - @ctz(@as(u64, max_line_slots))));
+    }
+
+    /// Single writer (the client thread). Returns false if the table is full.
+    pub fn addLineSamples(s: *Session, file: u32, line: u32, n: u64) bool {
+        if (line == 0 or file == none) return false;
+        const key = lineKey(file, line);
+        var i = lineHash(key);
+        var probes: usize = 0;
+        while (probes < max_line_slots) : (probes += 1) {
+            const slot = &s.line_samples[i];
+            const k = load(&slot.key);
+            if (k == key) {
+                add(&slot.samples, n);
+                return true;
+            }
+            if (k == 0) {
+                store(&slot.samples, n);
+                store(&slot.key, key);
+                return true;
+            }
+            i = (i + 1) & (max_line_slots - 1);
         }
+        return false;
+    }
+
+    pub fn lineSamples(s: *const Session, file: u32, line: u32) u64 {
+        if (line == 0 or file == none) return 0;
+        const key = lineKey(file, line);
+        var i = lineHash(key);
+        var probes: usize = 0;
+        while (probes < max_line_slots) : (probes += 1) {
+            const slot = &s.line_samples[i];
+            const k = load(&slot.key);
+            if (k == key) return load(&slot.samples);
+            if (k == 0) return 0;
+            i = (i + 1) & (max_line_slots - 1);
+        }
+        return 0;
+    }
+
+    // ---- readers ----
+
+    pub fn publishedFuncs(s: *const Session) []const Func {
+        return s.funcs[0..@min(load(&s.n_funcs), max_funcs)];
+    }
+
+    pub fn funcName(s: *const Session, i: u32) []const u8 {
+        return cstr(&s.funcs[i].name);
+    }
+
+    pub fn filePath(s: *const Session, i: u32) []const u8 {
+        if (i == none or i >= load(&s.n_files)) return "";
+        return cstr(&s.files[i].path);
+    }
+
+    pub fn modulePath(s: *const Session, i: u32) []const u8 {
+        if (i >= load(&s.n_modules)) return "";
+        return cstr(&s.modules[i].path);
+    }
+
+    /// Ask the client to count `name` exactly. Returns the request sequence number.
+    pub fn requestFocusByName(s: *Session, name: []const u8) u32 {
+        const n = @min(name.len, name_len - 1);
+        @memcpy(s.focus_name[0..n], name[0..n]);
+        s.focus_name[n] = 0;
+        const seq = load(&s.focus_name_seq) + 1;
+        store(&s.focus_name_seq, seq);
+        return seq;
+    }
+
+    pub fn requestFocus(s: *Session, func: ?u32) void {
+        store(&s.focus_request, if (func) |f| f + 1 else 0);
+    }
+
+    pub fn currentFocus(s: *const Session) ?u32 {
+        const f = load(&s.focus_current);
+        return if (f == 0) null else f - 1;
     }
 };
 
-pub fn init_queue(write: bool) !*Queue {
-    var open_flags = if (write) c.O_RDWR | c.O_CREAT | c.O_EXCL else c.O_RDWR;
-    var mmap_mode = c.PROT_WRITE | c.PROT_READ;
-
-    var fd = c.shm_open("/bxdata", open_flags, c.S_IRUSR | c.S_IWUSR);
-    if (fd == -1) {
-        return error.FailedToOpenSHM;
-    }
-
-    if (write) {
-        if (c.ftruncate(fd, @sizeOf(Queue)) == -1) {
-            return error.FailedToFtruncate;
-        }
-    }
-
-    var ptr = @ptrCast(*Queue, @alignCast(8, c.mmap(null, @sizeOf(Queue), mmap_mode, c.MAP_SHARED, fd, 0)));
-    if (ptr == c.MAP_FAILED) {
-        return error.FailedToMMAP;
-    }
-
-    return ptr;
+pub fn cstr(buf: []const u8) []const u8 {
+    return std.mem.sliceTo(buf, 0);
 }
 
-pub fn deinit_queue(queue_ptr: *Queue, delete: bool) void {
-    _ = c.munmap(queue_ptr, @sizeOf(Queue));
-    if (delete) {
-        _ = c.shm_unlink("/bxdata");
+pub fn setCstr(buf: []u8, s: []const u8) void {
+    const n = @min(s.len, buf.len - 1);
+    @memcpy(buf[0..n], s[0..n]);
+    buf[n] = 0;
+}
+
+// ---- mapping ----
+
+fn shmName(buf: []u8, pid: u32) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "/bx.{d}", .{pid}, 0) catch unreachable;
+}
+
+pub fn create(pid: u32) !*Session {
+    var name_buf: [32]u8 = undefined;
+    const name = shmName(&name_buf, pid);
+    // a stale session from a previous process with the same pid
+    _ = c.shm_unlink(name);
+    const fd = c.shm_open(name, c.O_RDWR | c.O_CREAT | c.O_EXCL, @as(c_uint, c.S_IRUSR | c.S_IWUSR));
+    if (fd == -1) return error.FailedToCreateSHM;
+    defer _ = c.close(fd);
+    if (c.ftruncate(fd, @sizeOf(Session)) == -1) return error.FailedToFtruncate;
+    const s = try map(fd);
+    s.version = version;
+    s.pid = pid;
+    Session.store(&s.magic, magic);
+    return s;
+}
+
+pub fn open(pid: u32) !*Session {
+    var name_buf: [32]u8 = undefined;
+    const fd = c.shm_open(shmName(&name_buf, pid), c.O_RDWR, @as(c_uint, 0));
+    if (fd == -1) return error.NoSuchSession;
+    defer _ = c.close(fd);
+    if (c.lseek(fd, 0, c.SEEK_END) < @sizeOf(Session)) return error.IncompatibleSession;
+    const s = try map(fd);
+    if (Session.load(&s.magic) != magic or s.version != version) {
+        unmap(s);
+        return error.IncompatibleSession;
     }
+    return s;
+}
+
+fn map(fd: c_int) !*Session {
+    const ptr = c.mmap(null, @sizeOf(Session), c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED, fd, 0);
+    if (ptr == c.MAP_FAILED) return error.FailedToMMAP;
+    return @ptrCast(@alignCast(ptr));
+}
+
+pub fn unmap(s: *Session) void {
+    _ = c.munmap(s, @sizeOf(Session));
+}
+
+pub fn unlink(pid: u32) void {
+    var name_buf: [32]u8 = undefined;
+    _ = c.shm_unlink(shmName(&name_buf, pid));
+}
+
+pub fn processAlive(pid: u32) bool {
+    return c.kill(@intCast(pid), 0) == 0 or c.__errno_location().* == c.EPERM;
+}
+
+/// Finds the most recently started live session, or null.
+pub fn findSession() ?u32 {
+    const dir = c.opendir("/dev/shm") orelse return null;
+    defer _ = c.closedir(dir);
+    var best: ?u32 = null;
+    var best_started: u64 = 0;
+    while (c.readdir(dir)) |ent| {
+        const name = cstr(&ent.*.d_name);
+        if (!std.mem.startsWith(u8, name, "bx.")) continue;
+        const pid = std.fmt.parseInt(u32, name[3..], 10) catch continue;
+        if (!processAlive(pid)) continue;
+        const s = open(pid) catch continue;
+        defer unmap(s);
+        if (best == null or s.started_ms >= best_started) {
+            best_started = s.started_ms;
+            best = pid;
+        }
+    }
+    return best;
+}
+
+test "line sample table" {
+    const s = try std.testing.allocator.create(Session);
+    defer std.testing.allocator.destroy(s);
+    s.* = std.mem.zeroes(Session);
+
+    try std.testing.expect(s.addLineSamples(3, 10, 5));
+    try std.testing.expect(s.addLineSamples(3, 10, 2));
+    try std.testing.expect(s.addLineSamples(4, 10, 1));
+    try std.testing.expect(!s.addLineSamples(4, 0, 1));
+    try std.testing.expectEqual(@as(u64, 7), s.lineSamples(3, 10));
+    try std.testing.expectEqual(@as(u64, 1), s.lineSamples(4, 10));
+    try std.testing.expectEqual(@as(u64, 0), s.lineSamples(5, 10));
+}
+
+test "line sample table fills up gracefully" {
+    const s = try std.testing.allocator.create(Session);
+    defer std.testing.allocator.destroy(s);
+    s.* = std.mem.zeroes(Session);
+    var i: u32 = 1;
+    while (i <= max_line_slots) : (i += 1) try std.testing.expect(s.addLineSamples(1, i, 1));
+    try std.testing.expect(!s.addLineSamples(2, 1, 1));
+    try std.testing.expectEqual(@as(u64, 1), s.lineSamples(1, max_line_slots));
+}
+
+test "focus requests" {
+    const s = try std.testing.allocator.create(Session);
+    defer std.testing.allocator.destroy(s);
+    s.* = std.mem.zeroes(Session);
+    try std.testing.expectEqual(@as(?u32, null), s.currentFocus());
+    s.requestFocus(4);
+    try std.testing.expectEqual(@as(u32, 5), s.focus_request);
+    const seq = s.requestFocusByName("work");
+    try std.testing.expectEqual(@as(u32, 1), seq);
+    try std.testing.expectEqualStrings("work", cstr(&s.focus_name));
 }
