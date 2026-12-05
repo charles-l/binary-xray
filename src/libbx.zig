@@ -219,7 +219,10 @@ const ModInfo = struct {
     }
 
     /// index of the line-table row covering `pc`, if any
-    fn findRow(m: *const ModInfo, pc: u64) ?*const Row {
+    /// The line row covering `pc`, in the function starting at `func_start`: a
+    /// row from before it is the end of some other code's line table (as when
+    /// the function has no line info of its own), not this code's line.
+    fn findRow(m: *const ModInfo, pc: u64, func_start: u64) ?*const Row {
         var lo: usize = 0;
         var hi: usize = m.rows.len;
         while (lo < hi) {
@@ -228,7 +231,7 @@ const ModInfo = struct {
         }
         if (lo == 0) return null;
         const row = &m.rows[lo - 1];
-        return if (row.line == 0) null else row;
+        return if (row.line == 0 or row.addr < func_start) null else row;
     }
 };
 
@@ -740,7 +743,7 @@ fn attributeSample(s: *const Ring.Slot) void {
     if (f == none) return;
     Session.add(&session.funcs[f].samples, 1);
     _ = session.addPcSamples(pc, 1);
-    if (m.findRow(pc)) |row| {
+    if (m.findRow(pc, sym.start)) |row| {
         _ = session.addLineSamples(publishModuleFile(m, row.file), row.line, 1);
     }
 
@@ -1155,7 +1158,7 @@ fn publishBb(f: Focus, rec: *BbRec) void {
     var lines: [64]Key = undefined;
     var n: usize = 0;
     // the row covering the block's first instruction...
-    if (m.findRow(rec.start)) |row| {
+    if (m.findRow(rec.start, f.sym.start)) |row| {
         lines[0] = .{ .file = row.file, .line = row.line, .site = m.inlineAt(rec.start) orelse none };
         n = 1;
     }
@@ -1310,7 +1313,7 @@ fn publishInsns(m: *ModInfo, sym: *FuncSym, fidx: u32) void {
         const insn = &session.insns[first + n];
         insn.* = .{ .addr = pc, .target = direct_target, .file = none, .line = 0, .len = @intCast(@intFromPtr(next) - pc), .kind = kind, .text = @splat(0) };
         shm.setCstr(&insn.text, text[start..len]);
-        if (m.findRow(pc)) |row| {
+        if (m.findRow(pc, sym.start)) |row| {
             insn.file = publishModuleFile(m, row.file);
             insn.line = row.line;
         }

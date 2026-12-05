@@ -75,7 +75,8 @@ with `↑`/`↓` (or `j`/`k`) and press `enter` to zoom in: from then on every b
 of that function is counted exactly, and bxtop shows per-line executions per second,
 total executions and samples next to the source. `d` switches to its disassembly,
 annotated the same way per instruction and grouped under source lines (handy at `-O2`,
-where lines are a rough guide). `v` turns on dataflow profiling for it (below).
+where lines are a rough guide; a function without line info, from a library or a binary
+built without `-g`, opens on it directly). `v` turns on dataflow profiling for it (below).
 `b`/`esc` goes back (and stops
 counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
 
@@ -124,10 +125,17 @@ cc -g -O2 -pthread examples/dataflow.c -o dataflow
   `-fno-omit-frame-pointer` (some distributions' libraries, glibc included, are built
   without), and a sample in a leaf function that sets up no frame skips its caller.
 * **Loops and branches:** in focus mode bxtop notes, per line and per instruction, how
-  many iterations each loop runs per entry and how often each conditional branch is
-  taken. Both come from the exact block counts and the function's control flow graph;
-  the few branches whose outcome the graph can't tell get a counter of their own.
-  `--dump --focus` also lists the hottest call sites.
+  many iterations each loop runs per entry ("loop 4001×/entry": counted in machine code,
+  so an unrolled loop shows fewer than the source) and what each conditional branch
+  does. A branch that can leave its loop says how often it does ("exits loop 0.02%"),
+  one that can steer around a whole loop says how often it skips it ("skips loop 0%"),
+  and any other says how often it's taken ("taken 33%": in the machine code's sense, which
+  the compiler may have flipped from the source's). A line's note leaves out branches that
+  run under 1% as often as its busiest one, such as the checks before a loop, and only
+  counts them ("+3 cold"); `d` shows each one. Branches near 0% or 100% are cheap;
+  the ones in between are where the CPU mispredicts. All of it comes from the exact block
+  counts and the function's control flow graph; the few branches whose outcome the graph
+  can't tell get a counter of their own. `--dump --focus` also lists the hottest call sites.
 * **Dataflow, opt-in (`v`):** the focused code also records what it works on: argument
   values at entry, divisors, and the addresses of its loads and stores (not stack ones).
   bxtop shows the common values ("÷3 100%", "rdx 16 50% 1 50%": constants worth

@@ -328,38 +328,90 @@ fn fmtCount(buf: []u8, n: f64) []const u8 {
 // ---------------------------------------------------------------------------
 // notes on loops and branches (focused function)
 
-/// "loop 8000×/entry", "taken 33%" for instruction `k` of the focused code.
+/// A share as a percentage, with the precision a branch's needs: "33%",
+/// "0.02%", "<0.01%", "99.98%".
+fn printPct(w: *std.Io.Writer, f: f64) void {
+    const p = 100 * f;
+    (if (p <= 0)
+        w.writeAll("0%")
+    else if (p >= 100)
+        w.writeAll("100%")
+    else if (p < 0.01)
+        w.writeAll("<0.01%")
+    else if (p > 99.99)
+        w.writeAll(">99.99%")
+    else if (p < 1 or p > 99)
+        w.print("{d:.2}%", .{p})
+    else
+        w.print("{d:.0}%", .{p})) catch {};
+}
+
+/// What a branch's share means, per role (see view.BranchInfo).
+fn roleLabel(role: view.BranchRole) []const u8 {
+    return switch (role) {
+        .loop_back => "loops back",
+        .loop_exit => "exits loop",
+        .skips_loop => "skips loop",
+        .other => "taken",
+    };
+}
+
+/// "loop 8000×/entry", "exits loop 0.02%", "taken 33%" for instruction `k`
+/// of the focused code.
 fn insnNote(buf: []u8, m: *const Model, k: usize) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     for (m.loops.items) |l| if (l.header == k and l.iterationsPerEntry() >= 1.05) {
         w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
     };
-    for (m.branches.items) |b| if (b.insn == k and b.runs > 0) {
-        w.print("taken {d:.1}%", .{100 * b.takenFraction()}) catch {};
-    };
     if (m.lines_for) |f| {
         const owner = view.blockOwner(m.s, f);
         const insns = m.s.funcInsns(owner);
+        for (m.branches.items) |b| if (b.insn == k and b.runs > 0 and k < insns.len) {
+            const info = view.branchInfo(insns, m.loops.items, b);
+            w.print("{s} ", .{roleLabel(info.role)}) catch {};
+            printPct(&w, info.fraction);
+        };
         if (k < insns.len) insnSiteNotes(&w, m.s, owner, insns[k].addr);
     }
     return std.mem.trim(u8, w.buffered(), " ");
 }
 
-/// The same for source line `line` of `file`: its loops, and its conditional
-/// branches' taken shares (the compiler may have flipped their sense: see `d`).
+/// The same for source line `line` of `file`: its loops, and what its
+/// conditional branches do. Only branches that run about as often as the
+/// line's busiest are shown, the rest (checks before or after a loop, say)
+/// counted as "cold"; a loop's own back edge is left to its "loop" note.
 fn lineNote(buf: []u8, m: *const Model, insns: []const shm.Insn, file: u32, line: u32) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     for (m.loops.items) |l| {
         const h = insns[loopLineInsn(insns, l.header)];
         if (h.file == file and h.line == line and l.iterationsPerEntry() >= 1.05) w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
     }
-    var n: usize = 0;
+    var busiest: u64 = 0;
+    for (m.branches.items) |b| {
+        const i = insns[b.insn];
+        if (i.file == file and i.line == line) busiest = @max(busiest, b.runs);
+    }
+    var cold: usize = 0;
+    var prev: ?view.BranchRole = null;
     for (m.branches.items) |b| {
         const i = insns[b.insn];
         if (i.file != file or i.line != line or b.runs == 0) continue;
-        w.print("{s}{d:.0}%", .{ if (n == 0) "branch taken " else "/", 100 * b.takenFraction() }) catch {};
-        n += 1;
+        const info = view.branchInfo(insns, m.loops.items, b);
+        if (info.role == .loop_back) continue;
+        if (b.runs * 100 < busiest) {
+            cold += 1;
+            continue;
+        }
+        // "taken 33%/33%": the same kind in a row shares its label
+        if (prev == info.role) {
+            w.writeAll("/") catch {};
+        } else {
+            w.print("{s}{s} ", .{ if (prev != null) "  " else "", roleLabel(info.role) }) catch {};
+        }
+        printPct(&w, info.fraction);
+        prev = info.role;
     }
+    if (cold > 0) w.print("{s}+{d} cold", .{ if (prev != null) "  " else "", cold }) catch {};
     if (m.lines_for) |f| {
         w.writeAll("  ") catch {};
         lineSiteNotes(&w, m.s, insns, view.blockOwner(m.s, f), file, line);
@@ -587,10 +639,14 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
 
     if (focused) |fi| {
         const f = &s.funcs[fi];
-        try out.print(gpa, "\n{s} ({s}), {d} blocks counted exactly over {d:.1}s:\n", .{ s.funcName(fi), s.filePath(f.file), view.instrumentedBlocks(s, fi), a.wait_s });
-        try out.print(gpa, "{s:>6} {s:>10} {s:>12} {s:>8}\n", .{ "LINE", "EXEC/s", "EXECS", "SAMPLES" });
-        const src: ?view.Source = if (f.file != shm.none) view.Source.load(gpa, io, s.filePath(f.file)) catch null else null;
+        const has_lines = f.file != shm.none;
+        try out.print(gpa, "\n{s} ({s}), {d} blocks counted exactly over {d:.1}s:\n", .{
+            s.funcName(fi), if (has_lines) s.filePath(f.file) else "no line info", view.instrumentedBlocks(s, fi), a.wait_s,
+        });
+        if (has_lines) try out.print(gpa, "{s:>6} {s:>10} {s:>12} {s:>8}\n", .{ "LINE", "EXEC/s", "EXECS", "SAMPLES" });
+        const src: ?view.Source = if (has_lines) view.Source.load(gpa, io, s.filePath(f.file)) catch null else null;
         for (m.exec.items, 0..) |n, k| {
+            if (!has_lines) break;
             const line = f.first_line + @as(u32, @intCast(k));
             try out.print(gpa, "{d:>6} {d:>10.0} {d:>12} {d:>8}  ", .{ line, m.exec_rates.rate.items[k], n, m.line_samples.items[k] });
             if (src) |sr| _ = try appendClipped(&out, gpa, sr.line(line), 100);
@@ -601,7 +657,8 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         }
         if (a.dataflow) try dumpSites(gpa, s, fi, &out);
         try dumpCalls(gpa, s, &m, fi, &out);
-        if (a.disasm) try dumpDisasm(gpa, io, s, &m, fi, &out);
+        // without line info, the instructions are all there is to show
+        if (a.disasm or !has_lines) try dumpDisasm(gpa, io, s, &m, fi, &out);
         if (a.ab) |spec| try dumpAB(gpa, io, s, fi, spec, a.wait_s, &out);
         if (a.dataflow) s.requestDataflow(false);
         s.requestFocus(null);
@@ -976,10 +1033,6 @@ const Ui = struct {
 
     /// Switch to the line view of `f`, counting it exactly.
     fn zoomInto(ui: *Ui, f: u32) void {
-        if (ui.m.s.funcs[f].file == shm.none) {
-            ui.status = "no line info for that function (built without -g?)";
-            return;
-        }
         ui.m.s.requestFocus(f);
         ui.in_lines = true;
         ui.line_top = 0;
@@ -1135,8 +1188,12 @@ const Ui = struct {
         const insns = s.funcInsns(owner);
 
         var help: [512]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " {s}  disassembly of {s}, {d} instructions   d: source   b/esc: back to functions", .{
-            s.funcName(fi), s.funcName(owner), insns.len,
+        const hl = std.fmt.bufPrint(&help, " {s}  disassembly of {s}, {d} instructions   {s}   v: dataflow {s}   b/esc: back to functions", .{
+            s.funcName(fi),
+            s.funcName(owner),
+            insns.len,
+            if (s.funcs[fi].file == shm.none) "no line info (built without -g?)" else "d: source",
+            if (Session.load(&s.dataflow_current) != 0) "on" else "off",
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
         _ = try appendClipped(out, gpa, hl, w);
@@ -1202,7 +1259,8 @@ const Ui = struct {
             try out.appendSlice(gpa, " switching to exact counting...\x1b[K\r\n");
             return;
         };
-        if (ui.disasm) return ui.renderDisasm(gpa, out, rows, w, fi);
+        // without line info (no -g), the instructions are all there is
+        if (ui.disasm or s.funcs[fi].file == shm.none) return ui.renderDisasm(gpa, out, rows, w, fi);
         const f = &s.funcs[fi];
 
         if (ui.src_file != f.file) {

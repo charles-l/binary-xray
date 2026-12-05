@@ -269,6 +269,8 @@ pub const Loop = struct {
     back: u64,
     /// times control came into the loop from outside it
     entries: u64,
+    /// index of its last instruction (its last backward branch to `header`)
+    last: usize = 0,
 
     pub fn iterationsPerEntry(l: Loop) f64 {
         return if (l.entries == 0) 0 else @as(f64, @floatFromInt(l.back + l.entries)) / @as(f64, @floatFromInt(l.entries));
@@ -316,6 +318,7 @@ pub fn loops(gpa: std.mem.Allocator, s: *const Session, func: u32, insn_exec: []
     }
 
     for (out.items, ends.items) |*l, e| {
+        l.last = e;
         const lo = insns[l.header].addr;
         const hi = insns[e].addr;
         // falling into the start
@@ -343,6 +346,114 @@ pub fn loops(gpa: std.mem.Allocator, s: *const Session, func: u32, insn_exec: []
             return a.header < b.header;
         }
     }.lt);
+}
+
+/// What a conditional branch does, as far as the loops of its function go.
+pub const BranchRole = enum {
+    /// jumps back to the top of the (innermost) loop it's in
+    loop_back,
+    /// one way leads out of the loop it's in
+    loop_exit,
+    /// outside any loop, jumps over a whole loop (e.g. "if n <= 0 skip it")
+    skips_loop,
+    other,
+};
+
+pub const BranchInfo = struct {
+    role: BranchRole,
+    /// how often it does what `role` says, of the times it ran: goes back,
+    /// leaves the loop, skips the loop; for .other, how often it's taken
+    fraction: f64,
+};
+
+/// Classifies branch `b` of `insns` using `loops_` (those under 1.05
+/// iterations per entry don't count as loops, see `loops`).
+pub fn branchInfo(insns: []const shm.Insn, loops_: []const Loop, b: BranchStat) BranchInfo {
+    const k = b.insn;
+    const taken = b.takenFraction();
+    const target = insnIndex(insns, insns[k].target);
+    const next: ?usize = if (k + 1 < insns.len) k + 1 else null;
+    // the innermost loop containing it
+    var inner: ?Loop = null;
+    for (loops_) |l| {
+        if (l.iterationsPerEntry() < 1.05 or k < l.header or k > l.last) continue;
+        if (inner == null or l.last - l.header < inner.?.last - inner.?.header) inner = l;
+    }
+    if (inner) |l| {
+        if (k == l.last and target == l.header) return .{ .role = .loop_back, .fraction = taken };
+        // A side that can't get back into the loop leaves it. (Code placed
+        // outside the loop's range that jumps back in, like a slow path, doesn't
+        // count; nor do enclosing loops' next iterations, by not searching
+        // past their tops.)
+        const stay: Goal = .{ .lo = l.header, .hi = l.last, .avoid = k, .stops = loops_, .self = l.header };
+        const target_out = if (target) |t| !reaches(insns, t, stay) else true;
+        const next_out = if (next) |n| !reaches(insns, n, stay) else true;
+        if (target_out and !next_out) return .{ .role = .loop_exit, .fraction = taken };
+        if (next_out and !target_out) return .{ .role = .loop_exit, .fraction = 1 - taken };
+        return .{ .role = .other, .fraction = taken };
+    }
+    // outside its loops: does one way lead into a loop and the other not?
+    // (e.g. "n <= 0: skip it", wherever the compiler put the code it skips to)
+    for (loops_) |l| {
+        if (l.iterationsPerEntry() < 1.05) continue;
+        const into: Goal = .{ .lo = l.header, .hi = l.header, .avoid = k };
+        const via_target = if (target) |t| reaches(insns, t, into) else false;
+        const via_next = if (next) |n| reaches(insns, n, into) else false;
+        if (via_target != via_next) return .{ .role = .skips_loop, .fraction = if (via_next) taken else 1 - taken };
+    }
+    return .{ .role = .other, .fraction = taken };
+}
+
+const Goal = struct {
+    /// instructions to reach: lo...hi
+    lo: usize,
+    hi: usize,
+    /// don't go through this one (the branch asking)
+    avoid: usize,
+    /// nor through the tops of these loops (but `self`'s)
+    stops: []const Loop = &.{},
+    self: usize = std.math.maxInt(usize),
+};
+
+/// Whether control can get from instruction `from` to `goal`, following
+/// jumps, branches both ways, and calls as returning. Gives up (true, "no
+/// idea") on huge functions.
+fn reaches(insns: []const shm.Insn, from: usize, goal: Goal) bool {
+    const max = 8192;
+    if (insns.len > max) return true;
+    var seen: std.StaticBitSet(max) = .empty;
+    var stack: [max]u16 = undefined;
+    stack[0] = @intCast(from);
+    var n: usize = 1;
+    seen.set(from);
+    while (n > 0) {
+        n -= 1;
+        const i: usize = stack[n];
+        if (i >= goal.lo and i <= goal.hi) return true;
+        if (i == goal.avoid) continue;
+        const stop = for (goal.stops) |l| {
+            if (l.header == i and i != goal.self and l.iterationsPerEntry() >= 1.05) break true;
+        } else false;
+        if (stop) continue;
+        var succ: [2]?usize = .{ null, null };
+        switch (insns[i].kind) {
+            .ret, .indirect_jmp => {},
+            .jmp => succ[0] = insnIndex(insns, insns[i].target),
+            .cbr => {
+                succ[0] = insnIndex(insns, insns[i].target);
+                if (i + 1 < insns.len) succ[1] = i + 1;
+            },
+            else => if (i + 1 < insns.len) {
+                succ[0] = i + 1;
+            },
+        }
+        for (succ) |sx| if (sx) |x| if (!seen.isSet(x)) {
+            seen.set(x);
+            stack[n] = @intCast(x);
+            n += 1;
+        };
+    }
+    return false;
 }
 
 fn insnIndex(insns: []const shm.Insn, addr: u64) ?usize {
@@ -638,4 +749,78 @@ test "rotated loop entered at its test" {
     try std.testing.expectEqual(@as(usize, 1), lp.items.len);
     try std.testing.expectEqual(@as(u64, 4), lp.items[0].entries);
     try std.testing.expectApproxEqAbs(@as(f64, 101), lp.items[0].iterationsPerEntry(), 1e-9);
+}
+
+test "branch roles" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    @memset(std.mem.asBytes(s), 0);
+    s.n_funcs = 1;
+    s.funcs[0].inlined_into = shm.none;
+    // 10: jcc 20 (n <= 0: skip the loop); 12: body; 14: jcc 20 (exit);
+    // 16: body; 18: jmp 12; 20: ret
+    const kinds = [_]shm.InsnKind{ .cbr, .other, .cbr, .other, .jmp, .ret };
+    const targets = [_]u64{ 20, 0, 20, 0, 12, 0 };
+    for (kinds, targets, 0..) |kd, t, i| s.insns[i] = .{ .addr = 10 + 2 * i, .target = t, .file = 0, .line = 0, .len = 2, .kind = kd, .text = @splat(0) };
+    s.n_insns = 6;
+    s.funcs[0].insn_count = 6;
+    s.n_branches = 2;
+    s.branches[0] = .{ .addr = 10, .func = 0 };
+    s.branches[1] = .{ .addr = 14, .func = 0 };
+    s.branch_taken[0] = 0;
+    s.branch_taken[1] = 4; // 4 calls, 100 iterations each
+    const exec = [_]u64{ 4, 400, 400, 396, 396, 4 };
+    var br: std.ArrayList(BranchStat) = .empty;
+    defer br.deinit(gpa);
+    try branchStats(gpa, s, 0, &exec, &br);
+    var lp: std.ArrayList(Loop) = .empty;
+    defer lp.deinit(gpa);
+    try loops(gpa, s, 0, &exec, br.items, &lp);
+    try std.testing.expectEqual(@as(usize, 1), lp.items.len);
+    try std.testing.expectEqual(@as(usize, 4), lp.items[0].last);
+    try std.testing.expectApproxEqAbs(@as(f64, 100), lp.items[0].iterationsPerEntry(), 1e-9);
+
+    const insns = s.funcInsns(0);
+    try std.testing.expectEqual(@as(usize, 2), br.items.len);
+    const skip = branchInfo(insns, lp.items, br.items[0]);
+    try std.testing.expectEqual(BranchRole.skips_loop, skip.role);
+    try std.testing.expectEqual(@as(f64, 0), skip.fraction);
+    const exit = branchInfo(insns, lp.items, br.items[1]);
+    try std.testing.expectEqual(BranchRole.loop_exit, exit.role);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.01), exit.fraction, 1e-9);
+}
+
+test "a slow path that rejoins the loop isn't an exit" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    @memset(std.mem.asBytes(s), 0);
+    s.n_funcs = 1;
+    s.funcs[0].inlined_into = shm.none;
+    // 10: jcc 22 (skip); 12: body (top); 14: jcc 24 (rare slow path);
+    // 16: jcc 22 (exit); 18: jmp 12; 20: pad; 22: ret; 24: slow; 26: jmp 16
+    const kinds = [_]shm.InsnKind{ .cbr, .other, .cbr, .cbr, .jmp, .other, .ret, .other, .jmp };
+    const targets = [_]u64{ 22, 0, 24, 22, 12, 0, 0, 0, 16 };
+    for (kinds, targets, 0..) |kd, t, i| s.insns[i] = .{ .addr = 10 + 2 * i, .target = t, .file = 0, .line = 0, .len = 2, .kind = kd, .text = @splat(0) };
+    s.n_insns = kinds.len;
+    s.funcs[0].insn_count = kinds.len;
+    s.n_branches = 1;
+    s.branches[0] = .{ .addr = 10, .func = 0 };
+    s.branch_taken[0] = 0;
+    const exec = [_]u64{ 4, 400, 400, 400, 396, 0, 4, 2, 2 };
+    var br: std.ArrayList(BranchStat) = .empty;
+    defer br.deinit(gpa);
+    try branchStats(gpa, s, 0, &exec, &br);
+    var lp: std.ArrayList(Loop) = .empty;
+    defer lp.deinit(gpa);
+    try loops(gpa, s, 0, &exec, br.items, &lp);
+    const insns = s.funcInsns(0);
+    try std.testing.expectEqual(@as(usize, 3), br.items.len);
+    const want = [_]struct { BranchRole, f64 }{ .{ .skips_loop, 0 }, .{ .other, 0.005 }, .{ .loop_exit, 0.01 } };
+    for (br.items, want) |b, w| {
+        const info = branchInfo(insns, lp.items, b);
+        try std.testing.expectEqual(w[0], info.role);
+        try std.testing.expectApproxEqAbs(w[1], info.fraction, 1e-9);
+    }
 }
