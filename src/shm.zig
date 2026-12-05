@@ -19,7 +19,7 @@ const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 9;
+pub const version: u32 = 10;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -196,6 +196,9 @@ pub const Session = extern struct {
     /// incremented by the client thread while the process is alive
     heartbeat: u64,
     exited: u32,
+    /// viewer → client: end the process as if killed by this signal (`bx stop`
+    /// asks this when a SIGTERM doesn't take, see bx.zig)
+    exit_request: u32,
     /// when the client started: dr_get_milliseconds(), counted from 1601 (see unixStartedMs)
     started_ms: u64,
     sample_period_ms: u32,

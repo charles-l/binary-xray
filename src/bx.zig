@@ -33,7 +33,7 @@ const usage =
     \\  callers FN [PID]                who calls FN (sampled call paths)
     \\  callees FN [PID]                what FN calls
     \\  ab FN LIB.so:SYMBOL [PID]       swap SYMBOL in for FN live, compare calls/s
-    \\  stop [PID]                      end the program (SIGTERM; SIGKILL after 5s with -9)
+    \\  stop [PID]                      end the program (SIGTERM; with -9, SIGKILL if that fails)
     \\  clean                           remove sessions left by programs that crashed
     \\
     \\PID defaults to the newest session. Commands taking a report accept -n ROWS
@@ -429,14 +429,18 @@ fn stop(io: std.Io, it: anytype) !void {
     const p = pid orelse shm.findSession() orelse die("no running session", .{});
     // only programs running under bx: don't kill an arbitrary pid by mistake
     const s = shm.open(p) catch die("pid {d} has no bx session", .{p});
-    shm.unmap(s);
+    defer shm.unmap(s);
     var cmd: [160]u8 = @splat(0);
     readCmdline(p, &cmd);
     if (c.kill(@intCast(p), c.SIGTERM) != 0) die("can't signal pid {d}", .{p});
     var waited: u32 = 0;
     while (shm.processAlive(p)) : (waited += 50) {
-        if (waited >= 5000) {
-            if (!force) die("pid {d} is still running 5s after SIGTERM; `bx stop -9 {d}` kills it", .{ p, p });
+        // The app gets its SIGTERM first, handler and all. DynamoRIO can sit
+        // on it, though (see libbx's clientThread), so after a while ask the
+        // client to end the process as if by SIGTERM.
+        if (waited == 2000) Session.store(&s.exit_request, @as(u32, c.SIGTERM));
+        if (waited >= 7000) {
+            if (!force) die("pid {d} is still running 7s after SIGTERM; `bx stop -9 {d}` kills it", .{ p, p });
             _ = c.kill(@intCast(p), c.SIGKILL);
             std.debug.print("killed {d} ({s})\n", .{ p, shm.cstr(&cmd) });
             return;

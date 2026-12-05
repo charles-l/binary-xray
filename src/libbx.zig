@@ -1996,6 +1996,17 @@ var parked: u32 = 0;
 fn clientThread(_: ?*anyopaque) callconv(.c) void {
     var dropped: u64 = 0;
     while (@atomicLoad(u32, &exiting, .acquire) == 0) {
+        // `bx stop`, when its SIGTERM didn't take: DynamoRIO 11.3 can leave a
+        // signal pending forever on a thread that was blocked in a syscall
+        // (e.g. pthread_join) while a flush suspended it
+        const exit_sig = Session.load(&session.exit_request);
+        if (exit_sig != 0) {
+            log("bx: exiting on request (signal {d})\n", .{exit_sig});
+            // eventExit runs on this thread now: don't make it wait for us
+            @atomicStore(u32, &parked, 1, .release);
+            // bits 8-15 name a signal to die of, as if killed by it
+            c.dr_exit_process(@intCast((exit_sig & 0xff) << 8));
+        }
         var n: usize = 0;
         while (ring.pop(&dropped)) |s| : (n += 1) {
             attributeSample(&s);
