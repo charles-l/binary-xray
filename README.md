@@ -50,10 +50,11 @@ with `↑`/`↓` (or `j`/`k`) and press `enter` to zoom in: from then on every b
 of that function is counted exactly, and bxtop shows per-line executions per second,
 total executions and samples next to the source. `d` switches to its disassembly,
 annotated the same way per instruction and grouped under source lines (handy at `-O2`,
-where lines are a rough guide). `b`/`esc` goes back (and stops
+where lines are a rough guide). `v` turns on dataflow profiling for it (below).
+`b`/`esc` goes back (and stops
 counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
 
-`bxtop --dump [--focus NAME [--disasm]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
+`bxtop --dump [--focus NAME [--disasm] [--dataflow]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
 prints the same tables once,
 for scripts.
 
@@ -91,3 +92,11 @@ drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
   taken. Both come from the exact block counts and the function's control flow graph;
   the few branches whose outcome the graph can't tell get a counter of their own.
   `--dump --focus` also lists the hottest call sites.
+* **Dataflow, opt-in (`v`):** the focused code also records what it works on: argument
+  values at entry, divisors, and the addresses of its loads and stores (not stack ones).
+  bxtop shows the common values ("÷3 100%", "rdx 16 50% 1 50%": constants worth
+  specializing on, common cases worth a fast path) and, per load or store, its stride
+  and working set ("stride +8, 1.2 MB": sequential; "irregular, 3.2 MB": cache misses).
+  Records go through a per-thread ring the client reads a sample of, so it costs more
+  than counting (about 1.4x on a memory-bound loop) but stays usable on a live program.
+  `examples/dataflow.c` has a sequential, a strided and a random walk to try it on.

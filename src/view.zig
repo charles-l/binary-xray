@@ -275,6 +275,9 @@ pub const Loop = struct {
     }
 };
 
+/// (A "loop" of about one iteration per entry is usually a backward jump that
+/// merges a path back into a loop rather than a loop; viewers hide those.)
+///
 /// Loops of `func`'s code: targets of backward jumps and branches, taking
 /// the code from the target to the last such branch as the loop. Each time a
 /// backward branch is taken is an iteration; entries are the times control

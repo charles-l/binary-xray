@@ -637,11 +637,52 @@ fn onSample(drcontext: ?*anyopaque, mcontext: [*c]c.dr_mcontext_t) callconv(.c) 
     ring.push(@intFromPtr(tag), frames[0..n], truncated);
 }
 
+// ---------------------------------------------------------------------------
+// SIGPROF: ours, unless the app wants it
+//
+// Now and then DynamoRIO hands one of our sampling timer's SIGPROFs to the
+// app (it seems when the timer fires while a thread is being relocated for a
+// flush), and an app without a handler dies of it. So drop SIGPROFs unless
+// the app has installed a handler, which we learn by watching rt_sigaction.
+
+/// whether the app has a SIGPROF handler (other than default or ignore)
+var app_handles_sigprof: u32 = 0;
+const sigprof = 27;
+const sys_rt_sigaction = 13;
+
+fn eventFilterSyscall(drcontext: ?*anyopaque, sysnum: c_int) callconv(.c) u8 {
+    _ = drcontext;
+    return @intFromBool(sysnum == sys_rt_sigaction);
+}
+
+fn eventPreSyscall(drcontext: ?*anyopaque, sysnum: c_int) callconv(.c) u8 {
+    if (sysnum != sys_rt_sigaction) return 1;
+    if (c.dr_syscall_get_param(drcontext, 0) != sigprof) return 1;
+    const act = c.dr_syscall_get_param(drcontext, 1);
+    if (act == 0) return 1;
+    var handler: usize = 0;
+    if (c.dr_safe_read(@ptrFromInt(act), @sizeOf(usize), &handler, null) == 0) return 1;
+    // SIG_DFL = 0, SIG_IGN = 1
+    @atomicStore(u32, &app_handles_sigprof, @intFromBool(handler > 1), .monotonic);
+    return 1;
+}
+
+fn eventSignal(drcontext: ?*anyopaque, info: [*c]c.dr_siginfo_t) callconv(.c) c.dr_signal_action_t {
+    _ = drcontext;
+    if (info.*.sig == sigprof and @atomicLoad(u32, &app_handles_sigprof, .monotonic) == 0) return c.DR_SIGNAL_SUPPRESS;
+    return c.DR_SIGNAL_DELIVER;
+}
+
 fn eventThreadInit(drcontext: ?*anyopaque) callconv(.c) void {
     _ = drcontext;
     const arr = allocCounters();
     const info = gpa.create(ThreadInfo) catch fail("out of memory", .{});
     info.* = .{};
+    var drings: [ring_slots.len]*DataRing = undefined;
+    for (&drings) |*r| {
+        r.* = gpa.create(DataRing) catch fail("out of memory", .{});
+        r.*.* = .{ .mem = @ptrCast(c.dr_raw_mem_alloc(ring_bytes, c.DR_MEMPROT_READ | c.DR_MEMPROT_WRITE, null) orelse fail("out of memory for a data ring", .{})) };
+    }
     const base: [*]u8 = @ptrCast(c.dr_get_dr_segment_base(tls_seg) orelse fail("no TLS segment", .{}));
     @as(*usize, @ptrCast(@alignCast(base + tls_offs))).* = @intFromPtr(arr);
     {
@@ -649,8 +690,10 @@ fn eventThreadInit(drcontext: ?*anyopaque) callconv(.c) void {
         defer lock.unlock();
         thread_counters.append(gpa, arr) catch fail("out of memory", .{});
         thread_infos.append(gpa, info) catch fail("out of memory", .{});
+        for (drings) |r| data_rings.append(gpa, r) catch fail("out of memory", .{});
     }
     @as(*usize, @ptrCast(@alignCast(base + tls_offs + tls_thread_info))).* = @intFromPtr(info);
+    for (ring_slots, drings) |offs, r| @as(*usize, @ptrCast(@alignCast(base + tls_offs + offs))).* = @intFromPtr(r.mem);
     // itimers are shared by a thread group; only the first thread installs it
     if (c.dr_get_itimer(c.ITIMER_PROF) == 0) {
         if (c.dr_set_itimer(c.ITIMER_PROF, session.sample_period_ms, onSample) == 0) {
@@ -785,7 +828,7 @@ fn addStack(frames: []const u32, truncated: bool) void {
 //
 // Where the flags are dead the check is a `cmp` and a `je`; elsewhere it
 // leaves them alone (`mov ecx, [flush_state]; jrcxz`, with
-// rcx saved in a TLS slot), so it fits anywhere and spills nothing. The clean
+// rcx pushed below the stack's red zone), so it fits anywhere and spills nothing. The clean
 // call takes no locks: DynamoRIO's flush relocates threads that are suspended
 // inside clean calls, so a thread there must never hold or wait for anything.
 
@@ -868,15 +911,18 @@ fn flagsDeadAtStart(ilist: ?*c.instrlist_t) bool {
 ///
 /// and otherwise, leaving the flags alone:
 ///
-///       mov [tls scratch], rcx
+///       lea rsp, [rsp - 128]; push rcx      (below the red zone)
 ///       mov ecx, [flush_state]
 ///       jrcxz idle
 ///       jmp pending
 ///   idle:
-///       mov rcx, [tls scratch]
+///       pop rcx; lea rsp, [rsp + 128]
 ///       jmp done
 ///   pending:
-///       mov rcx, [tls scratch]
+///       pop rcx; lea rsp, [rsp + 128]
+///
+/// (Not a TLS slot for rcx: a gs-relative store at the start of a trace
+/// occasionally crashed DynamoRIO's encoder while it emitted the trace.)
 ///       <clean call flushCallout(tag)>
 ///   done:
 fn insertFlushCheck(dc: ?*anyopaque, ilist: ?*c.instrlist_t, where: ?*c.instr_t, tag: u64, flags_dead: bool) void {
@@ -891,19 +937,34 @@ fn insertFlushCheck(dc: ?*anyopaque, ilist: ?*c.instrlist_t, where: ?*c.instr_t,
         ins(ilist, where, c.instr_create_0dst_2src(dc, c.OP_cmp, state, c.opnd_create_immed_int(0, c.OPSZ_4)));
         ins(ilist, where, c.instr_create_0dst_1src(dc, c.OP_je, c.opnd_create_instr(done)));
     } else {
-        const scratch = c.opnd_create_far_base_disp(tls_seg, c.DR_REG_NULL, c.DR_REG_NULL, 0, @intCast(tls_offs + tls_scratch), c.OPSZ_8);
+        // rcx goes on the stack, below the red zone (lea leaves the flags alone)
+        const rsp = c.DR_REG_RSP;
         const rcx = c.opnd_create_reg(c.DR_REG_RCX);
         const idle = c.instr_create_0dst_0src(dc, c.OP_LABEL);
         const pending = c.instr_create_0dst_0src(dc, c.OP_LABEL);
-        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_st, scratch, rcx));
+        const below = c.instr_create_1dst_1src(dc, c.OP_lea, c.opnd_create_reg(rsp), c.opnd_create_base_disp(rsp, c.DR_REG_NULL, 0, -128, c.OPSZ_lea));
+        const back = struct {
+            fn f(d: ?*anyopaque) ?*c.instr_t {
+                return c.instr_create_1dst_1src(d, c.OP_lea, c.opnd_create_reg(c.DR_REG_RSP), c.opnd_create_base_disp(c.DR_REG_RSP, c.DR_REG_NULL, 0, 128, c.OPSZ_lea));
+            }
+        }.f;
+        const pop = struct {
+            fn f(d: ?*anyopaque) ?*c.instr_t {
+                return c.instr_create_2dst_2src(d, c.OP_pop, c.opnd_create_reg(c.DR_REG_RCX), c.opnd_create_reg(c.DR_REG_RSP), c.opnd_create_reg(c.DR_REG_RSP), c.opnd_create_base_disp(c.DR_REG_RSP, c.DR_REG_NULL, 0, 0, c.OPSZ_8));
+            }
+        }.f;
+        ins(ilist, where, below);
+        ins(ilist, where, c.instr_create_2dst_2src(dc, c.OP_push, c.opnd_create_reg(rsp), c.opnd_create_base_disp(rsp, c.DR_REG_NULL, 0, -8, c.OPSZ_8), rcx, c.opnd_create_reg(rsp)));
         ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, c.opnd_create_reg(c.DR_REG_ECX), state));
         ins(ilist, where, c.instr_create_0dst_2src(dc, c.OP_jecxz, c.opnd_create_instr(idle), rcx));
         ins(ilist, where, c.instr_create_0dst_1src(dc, c.OP_jmp, c.opnd_create_instr(pending)));
         ins(ilist, where, idle);
-        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, rcx, scratch));
+        ins(ilist, where, pop(dc));
+        ins(ilist, where, back(dc));
         ins(ilist, where, c.instr_create_0dst_1src(dc, c.OP_jmp, c.opnd_create_instr(done)));
         ins(ilist, where, pending);
-        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, rcx, scratch));
+        ins(ilist, where, pop(dc));
+        ins(ilist, where, back(dc));
     }
     c.dr_insert_clean_call(dc, ilist, where, @ptrCast(@constCast(&flushCallout)), 0, 1, c.opnd_create_immed_int(@bitCast(tag), c.OPSZ_8));
     ins(ilist, where, done);
@@ -932,11 +993,15 @@ const counters_size = max_counters * @sizeOf(u64);
 /// space for branch counters (see insertTakenCounter)
 var tls_seg: c.reg_id_t = 0;
 var tls_offs: c.uint = 0;
-const tls_scratch = @sizeOf(usize);
 const tls_thread_info = 2 * @sizeOf(usize);
 const tls_branch_a = 3 * @sizeOf(usize);
 const tls_branch_b = 4 * @sizeOf(usize);
-const n_tls_slots = 5;
+const tls_ring = 5 * @sizeOf(usize);
+/// a separate ring for argument records: rare ones, read in full rather than
+/// drowned out by a loop's loads and stores
+const tls_arg_ring = 6 * @sizeOf(usize);
+const ring_slots = [_]c.uint{ tls_ring, tls_arg_ring };
+const n_tls_slots = 7;
 /// counter arrays of live threads (under `lock`)
 var thread_counters: std.ArrayList([*]u64) = .empty;
 /// sums from threads that have exited (under `lock`)
@@ -972,6 +1037,17 @@ fn eventThreadExit(drcontext: ?*anyopaque) callconv(.c) void {
         };
         gpa.destroy(info);
     }
+    for (ring_slots) |offs| {
+        const ring_slot: *usize = @ptrCast(@alignCast(base + tls_offs + offs));
+        if (ring_slot.* == 0) continue;
+        const mem: [*]u8 = @ptrFromInt(ring_slot.*);
+        ring_slot.* = 0;
+        for (data_rings.items, 0..) |r, i| if (r.mem == mem) {
+            _ = data_rings.swapRemove(i);
+            freeRing(r);
+            break;
+        };
+    }
     const slot: *usize = @ptrCast(@alignCast(base + tls_offs));
     if (slot.* == 0) return;
     const arr: [*]u64 = @ptrFromInt(slot.*);
@@ -987,6 +1063,9 @@ fn eventThreadExit(drcontext: ?*anyopaque) callconv(.c) void {
 /// How a block was instrumented when built; see eventAppInstruction.
 const Decision = struct {
     counted: bool = false,
+    /// whether it records data (see insertDataRecords), and starts the function
+    dataflow: bool = false,
+    entry: bool = false,
     /// whether its closing conditional branch gets a counter (see cfg.zig)
     count_branch: bool = false,
     func_start: u64 = 0,
@@ -1272,6 +1351,16 @@ fn pollFocusRequests() void {
         last_request = req;
         setFocus(if (req == 0) null else req - 1, true);
     }
+
+    const want_dataflow = Session.load(&session.dataflow_request) != 0;
+    if (want_dataflow != dataflow) {
+        dataflow = want_dataflow;
+        // rebuild the focused code with or without data records
+        if (focus) |f| wantFlush(f.sym.start, f.sym.end);
+        publishFlush();
+        Session.store(&session.dataflow_current, @intFromBool(dataflow));
+        log("bx: dataflow profiling {s}\n", .{if (dataflow) "on" else "off"});
+    }
     syncFocus();
 }
 
@@ -1281,8 +1370,11 @@ fn pollFocusRequests() void {
 /// eventAppInstruction through drmgr's user data (as an integer).
 const Plan = packed struct(u64) {
     counted: bool = false,
+    /// with dataflow on: record data (see insertDataRecords); `entry`: it starts the function
+    dataflow: bool = false,
+    entry: bool = false,
     /// counter slot of the block
-    bb_slot: u31 = 0,
+    bb_slot: u29 = 0,
     /// counter slot + 1 of its closing conditional branch's taken count, or 0
     branch_slot: u32 = 0,
 };
@@ -1305,14 +1397,17 @@ fn eventAnalysis(drcontext: ?*anyopaque, tag: ?*anyopaque, bb: ?*c.instrlist_t, 
             if (decision.counted) {
                 decision.func_start = focus.?.sym.start;
                 const last = c.instrlist_last_app(bb);
-                decision.count_branch = last != null and countableBranch(last) and
+                decision.dataflow = dataflow;
+                decision.entry = start == decision.func_start;
+                // (data records use drreg, which a branch counter's jump around its increment upsets)
+                decision.count_branch = !dataflow and last != null and countableBranch(last) and
                     counted_branches.contains(@intFromPtr(c.instr_get_app_pc(last)));
             }
             decisions.put(gpa, key, decision) catch {};
         }
         if (decision.counted) {
             if (bbCounter(drcontext, bb, start, decision.func_start)) |slot| {
-                plan = .{ .counted = true, .bb_slot = @intCast(slot) };
+                plan = .{ .counted = true, .dataflow = decision.dataflow, .entry = decision.entry, .bb_slot = @intCast(slot) };
                 if (decision.count_branch) {
                     const last = c.instrlist_last_app(bb);
                     if (branchCounter(@intFromPtr(c.instr_get_app_pc(last)), decision.func_start)) |bs| plan.branch_slot = bs + 1;
@@ -1371,6 +1466,7 @@ fn eventAppInstruction(
         }
     }
 
+    if (plan.dataflow and c.instr_is_app(inst) != 0) insertDataRecords(drcontext, bb, inst, plan.entry and c.drmgr_is_first_instr(drcontext, inst) != 0);
     if (plan.branch_slot != 0 and inst == c.instrlist_last_app(bb)) insertTakenCounter(drcontext, bb, inst, plan.branch_slot - 1);
     return c.DR_EMIT_STORE_TRANSLATIONS;
 }
@@ -1477,6 +1573,304 @@ fn branchCounter(addr: u64, func_start: u64) ?u32 {
 }
 
 // ---------------------------------------------------------------------------
+// dataflow: the values and addresses focused code works on (opt-in)
+//
+// With dataflow on, focused blocks also record, inline, (site, value) pairs
+// into a per-thread ring: argument registers at function entry, divisors, and
+// the addresses of loads and stores (not stack ones). The client thread reads
+// the newest records of each ring every round, so it sees a sample of them,
+// and keeps per site a histogram of values, or of the strides between one
+// thread's consecutive accesses, and the cache lines touched.
+
+const ring_entries = 1 << 15; // power of two
+const ring_header = 64; // the write cursor (a record count), then padding
+const ring_bytes = ring_header + ring_entries * 16;
+
+const DataRing = struct {
+    mem: [*]u8,
+    /// records consumed so far
+    read: u64 = 0,
+    /// site → the last address this thread accessed there
+    prev: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+
+    fn cursor(r: *const DataRing) u64 {
+        return @atomicLoad(u64, @as(*const u64, @ptrCast(@alignCast(r.mem))), .monotonic);
+    }
+
+    fn entry(r: *const DataRing, i: u64) struct { site: u32, value: u64 } {
+        const p = r.mem + ring_header + (i & (ring_entries - 1)) * 16;
+        return .{ .site = @as(*const u32, @ptrCast(@alignCast(p))).*, .value = @as(*const u64, @ptrCast(@alignCast(p + 8))).* };
+    }
+};
+/// rings of live threads (under `lock`)
+var data_rings: std.ArrayList(*DataRing) = .empty;
+/// whether focused code records data (under `lock`)
+var dataflow: bool = false;
+
+const SiteRec = struct {
+    id: u32,
+    kind: shm.SiteKind,
+    /// access size, or argument number
+    arg: u8,
+    events: u64 = 0,
+    /// value or stride → times seen
+    values: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    lines: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    lines_capped: bool = false,
+    min_addr: u64 = std.math.maxInt(u64),
+    max_addr: u64 = 0,
+    dirty: bool = false,
+};
+/// (addr, kind, arg) → site; by id (under `lock`)
+var site_index: std.AutoHashMapUnmanaged(struct { u64, shm.SiteKind, u8 }, *SiteRec) = .empty;
+var site_recs: std.ArrayList(*SiteRec) = .empty;
+
+/// The site for a record of `kind` at `addr`, published. Takes `lock`.
+fn siteFor(addr: u64, kind: shm.SiteKind, arg: u8) ?u32 {
+    lock.lock();
+    defer lock.unlock();
+    if (site_index.get(.{ addr, kind, arg })) |r| return r.id;
+    const id = session.n_sites;
+    if (id >= shm.max_sites) return null;
+    const m = moduleFor(addr) orelse return null;
+    const func = publishFunc(m, m.findFunc(addr));
+    if (func == none) return null;
+    const rec = gpa.create(SiteRec) catch return null;
+    rec.* = .{ .id = id, .kind = kind, .arg = arg };
+    site_index.put(gpa, .{ addr, kind, arg }, rec) catch {
+        gpa.destroy(rec);
+        return null;
+    };
+    site_recs.append(gpa, rec) catch {};
+    session.sites[id] = std.mem.zeroInit(shm.Site, .{ .addr = addr, .func = func, .kind = kind, .arg = arg });
+    Session.store(&session.n_sites, id + 1);
+    return id;
+}
+
+/// Client thread: take in the newest records of every thread. Caller holds `lock`.
+fn consumeDataRings() void {
+    for (data_rings.items) |dring| {
+        const end = dring.cursor();
+        var start = dring.read;
+        // only the newer half: the oldest slots may be getting overwritten
+        if (end -% start > ring_entries / 2) {
+            start = end - ring_entries / 2;
+            dring.prev.clearRetainingCapacity(); // strides across the gap would be wrong
+        }
+        var i = start;
+        while (i < end) : (i += 1) {
+            const e = dring.entry(i);
+            if (e.site >= site_recs.items.len) continue;
+            const rec = site_recs.items[e.site];
+            rec.events += 1;
+            rec.dirty = true;
+            switch (rec.kind) {
+                .arg, .divisor => {
+                    const v = if (rec.kind == .divisor and rec.arg < 8) e.value & ((@as(u64, 1) << @intCast(rec.arg * 8)) - 1) else e.value;
+                    countValue(rec, v);
+                },
+                .load, .store => {
+                    const gop = dring.prev.getOrPut(gpa, e.site) catch continue;
+                    if (gop.found_existing) countValue(rec, e.value -% gop.value_ptr.*);
+                    gop.value_ptr.* = e.value;
+                    rec.min_addr = @min(rec.min_addr, e.value);
+                    rec.max_addr = @max(rec.max_addr, e.value);
+                    if (rec.lines.count() < shm.Site.lines_cap) {
+                        rec.lines.put(gpa, e.value >> 6, {}) catch {};
+                    } else if (!rec.lines.contains(e.value >> 6)) {
+                        rec.lines_capped = true;
+                    }
+                },
+            }
+        }
+        dring.read = end;
+    }
+}
+
+fn freeRing(r: *DataRing) void {
+    r.prev.deinit(gpa);
+    _ = c.dr_raw_mem_free(r.mem, ring_bytes);
+    gpa.destroy(r);
+}
+
+fn countValue(rec: *SiteRec, v: u64) void {
+    if (rec.values.getPtr(v)) |n| {
+        n.* += 1;
+    } else if (rec.values.count() < shm.Site.distinct_cap) {
+        rec.values.put(gpa, v, 1) catch {};
+    }
+}
+
+/// Copy changed sites out to the session. Caller holds `lock`.
+fn publishSites() void {
+    for (site_recs.items) |rec| {
+        if (!rec.dirty) continue;
+        rec.dirty = false;
+        const s = &session.sites[rec.id];
+        var top: [shm.top_k]struct { v: u64, n: u64 } = @splat(.{ .v = 0, .n = 0 });
+        var it = rec.values.iterator();
+        while (it.next()) |kv| {
+            const n = kv.value_ptr.*;
+            if (n <= top[top.len - 1].n) continue;
+            var j = top.len - 1;
+            while (j > 0 and top[j - 1].n < n) : (j -= 1) top[j] = top[j - 1];
+            top[j] = .{ .v = kv.key_ptr.*, .n = n };
+        }
+        for (top, 0..) |t, j| {
+            Session.store(&s.values[j], t.v);
+            Session.store(&s.counts[j], t.n);
+        }
+        Session.store(&s.distinct, @intCast(rec.values.count()));
+        Session.store(&s.lines, rec.lines.count());
+        Session.store(&s.lines_capped, @intFromBool(rec.lines_capped));
+        Session.store(&s.min_addr, if (rec.max_addr == 0) 0 else rec.min_addr);
+        Session.store(&s.max_addr, rec.max_addr);
+        Session.store(&s.events, rec.events);
+    }
+}
+
+const gprs = [_]c.reg_id_t{
+    c.DR_REG_RAX, c.DR_REG_RBX, c.DR_REG_RCX, c.DR_REG_RDX, c.DR_REG_RSI, c.DR_REG_RDI, c.DR_REG_RBP, c.DR_REG_RSP,
+    c.DR_REG_R8,  c.DR_REG_R9,  c.DR_REG_R10, c.DR_REG_R11, c.DR_REG_R12, c.DR_REG_R13, c.DR_REG_R14, c.DR_REG_R15,
+};
+const arg_regs = [_]c.reg_id_t{ c.DR_REG_RDI, c.DR_REG_RSI, c.DR_REG_RDX, c.DR_REG_RCX, c.DR_REG_R8, c.DR_REG_R9 };
+
+/// Insert the data records of the app instruction `inst` (see the top of this
+/// section); `entry`: it starts a function.
+fn insertDataRecords(dc: ?*anyopaque, bb: ?*c.instrlist_t, inst: ?*c.instr_t, entry: bool) void {
+    const pc: u64 = @intFromPtr(c.instr_get_app_pc(inst));
+    if (entry) for (arg_regs, 0..) |r, i| {
+        if (!readsBeforeWrite(pc, r)) continue; // probably not an argument
+        if (siteFor(pc, .arg, @intCast(i))) |site| insertRecord(dc, bb, inst, site, .{ .reg = r }, tls_arg_ring);
+    };
+    const op = c.instr_get_opcode(inst);
+    if (op == c.OP_lea or c.instr_is_nop(inst) != 0 or (op >= c.OP_prefetchnta and op <= c.OP_prefetcht2)) return;
+    if (op == c.OP_div or op == c.OP_idiv) {
+        const d = c.instr_get_src(inst, 0);
+        const size: u8 = @intCast(c.opnd_size_in_bytes(c.opnd_get_size(d)));
+        if (siteFor(pc, .divisor, size)) |site| {
+            if (c.opnd_is_reg(d) != 0) {
+                insertRecord(dc, bb, inst, site, .{ .reg = c.reg_to_pointer_sized(c.opnd_get_reg(d)) }, tls_ring);
+            } else if (c.opnd_is_memory_reference(d) != 0) {
+                insertRecord(dc, bb, inst, site, .{ .load = d }, tls_ring);
+            }
+        }
+    }
+    for (0..2) |dir| {
+        const n: usize = @intCast(if (dir == 0) c.instr_num_srcs(inst) else c.instr_num_dsts(inst));
+        for (0..n) |i| {
+            const o = if (dir == 0) c.instr_get_src(inst, @intCast(i)) else c.instr_get_dst(inst, @intCast(i));
+            if (c.opnd_is_memory_reference(o) == 0) continue;
+            if (c.opnd_is_base_disp(o) != 0) {
+                const base = c.opnd_get_base(o);
+                if (base == c.DR_REG_RSP or base == c.DR_REG_RBP or base == c.DR_REG_ESP or base == c.DR_REG_EBP) continue; // the stack
+            }
+            const size: u8 = @intCast(@min(c.opnd_size_in_bytes(c.opnd_get_size(o)), 255));
+            if (siteFor(pc, if (dir == 0) .load else .store, size)) |site| insertRecord(dc, bb, inst, site, .{ .addr = o }, tls_ring);
+        }
+    }
+}
+
+/// Whether the function starting at `start` reads `reg` before writing it:
+/// whether it takes that argument. A linear scan of its first instructions
+/// (branches aren't followed), counting `xor r, r` and the like as writes.
+fn readsBeforeWrite(start: u64, reg: c.reg_id_t) bool {
+    const dc = global_dcontext;
+    const instr = c.instr_create(dc) orelse return true;
+    defer c.instr_destroy(dc, instr);
+    var pc = start;
+    for (0..64) |_| {
+        c.instr_reset(dc, instr);
+        const next = c.decode(dc, @ptrFromInt(pc), instr) orelse return false;
+        const op = c.instr_get_opcode(instr);
+        const zeroing = (op == c.OP_xor or op == c.OP_sub or op == c.OP_pxor or op == c.OP_xorps) and
+            c.instr_num_srcs(instr) >= 2 and c.opnd_same(c.instr_get_src(instr, 0), c.instr_get_src(instr, 1)) != 0;
+        if (!zeroing and c.instr_reads_from_reg(instr, reg, c.DR_QUERY_DEFAULT) != 0) return true;
+        if (c.instr_writes_to_reg(instr, reg, c.DR_QUERY_DEFAULT) != 0) return false;
+        if (c.instr_is_return(instr) != 0) return false;
+        pc = @intFromPtr(next);
+    }
+    return false;
+}
+
+const RecordValue = union(enum) {
+    /// an app register's value
+    reg: c.reg_id_t,
+    /// the address of a memory operand
+    addr: c.opnd_t,
+    /// the value at a memory operand
+    load: c.opnd_t,
+};
+
+/// Append (site, value) to this thread's ring, before `where`:
+///
+///       rv = value
+///       rp = this thread's ring; rc = [rp] & (entries - 1); rc <<= 4
+///       mov [rp + rc + header + 8], rv; mov dword [rp + rc + header], site
+///       add qword [rp], 1
+///
+/// Straight-line code, so drreg manages the registers and flags; none of the
+/// registers `where` uses are taken, so they keep their app values.
+/// `ring_offs`: which ring (see tls_arg_ring).
+fn insertRecord(dc: ?*anyopaque, bb: ?*c.instrlist_t, where: ?*c.instr_t, site: u32, value: RecordValue, ring_offs: c.uint) void {
+    // Registers an earlier record in this block borrowed may still hold scratch
+    // values (drreg restores lazily): put the app's values back first.
+    _ = c.drreg_restore_all(dc, bb, where);
+    var allowed: c.drvector_t = undefined;
+    if (c.drreg_init_and_fill_vector(&allowed, 1) != c.DRREG_SUCCESS) return;
+    defer _ = c.drvector_delete(&allowed);
+    for (gprs) |r| if (c.instr_uses_reg(where, r) != 0) {
+        _ = c.drreg_set_vector_entry(&allowed, r, 0);
+    };
+    if (value == .reg) _ = c.drreg_set_vector_entry(&allowed, value.reg, 0);
+
+    var rv: c.reg_id_t = 0;
+    var rp: c.reg_id_t = 0;
+    var rc: c.reg_id_t = 0;
+    if (c.drreg_reserve_register(dc, bb, where, &allowed, &rv) != c.DRREG_SUCCESS or
+        c.drreg_reserve_register(dc, bb, where, &allowed, &rp) != c.DRREG_SUCCESS or
+        c.drreg_reserve_register(dc, bb, where, &allowed, &rc) != c.DRREG_SUCCESS or
+        c.drreg_reserve_aflags(dc, bb, where) != c.DRREG_SUCCESS)
+    {
+        fail("couldn't reserve registers for a data record", .{});
+    }
+    const ins = struct {
+        fn f(l: ?*c.instrlist_t, w: ?*c.instr_t, i: ?*c.instr_t) void {
+            c.instrlist_meta_preinsert(l, w, i);
+        }
+    }.f;
+    switch (value) {
+        .reg => |r| _ = c.drreg_get_app_value(dc, bb, where, r, rv),
+        .addr, .load => |m| {
+            var swap: c.reg_id_t = c.DR_REG_NULL;
+            _ = c.drreg_restore_app_values(dc, bb, where, m, &swap);
+            _ = c.drutil_insert_get_mem_addr(dc, bb, where, m, rv, rc);
+            if (value == .load) {
+                const size = c.opnd_size_in_bytes(c.opnd_get_size(m));
+                const at = c.opnd_create_base_disp(rv, c.DR_REG_NULL, 0, 0, c.opnd_get_size(m));
+                ins(bb, where, switch (size) {
+                    8 => c.instr_create_1dst_1src(dc, c.OP_mov_ld, c.opnd_create_reg(rv), at),
+                    4 => c.instr_create_1dst_1src(dc, c.OP_mov_ld, c.opnd_create_reg(c.reg_resize_to_opsz(rv, c.OPSZ_4)), at),
+                    else => c.instr_create_1dst_1src(dc, c.OP_movzx, c.opnd_create_reg(c.reg_resize_to_opsz(rv, c.OPSZ_4)), at),
+                });
+            }
+        },
+    }
+    c.dr_insert_read_raw_tls(dc, bb, where, tls_seg, tls_offs + ring_offs, rp);
+    ins(bb, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, c.opnd_create_reg(rc), c.opnd_create_base_disp(rp, c.DR_REG_NULL, 0, 0, c.OPSZ_8)));
+    ins(bb, where, c.instr_create_1dst_2src(dc, c.OP_and, c.opnd_create_reg(rc), c.opnd_create_immed_int(ring_entries - 1, c.OPSZ_4), c.opnd_create_reg(rc)));
+    ins(bb, where, c.instr_create_1dst_2src(dc, c.OP_shl, c.opnd_create_reg(rc), c.opnd_create_immed_int(4, c.OPSZ_1), c.opnd_create_reg(rc)));
+    ins(bb, where, c.instr_create_1dst_1src(dc, c.OP_mov_st, c.opnd_create_base_disp(rp, rc, 1, ring_header + 8, c.OPSZ_8), c.opnd_create_reg(rv)));
+    ins(bb, where, c.instr_create_1dst_1src(dc, c.OP_mov_st, c.opnd_create_base_disp(rp, rc, 1, ring_header, c.OPSZ_4), c.opnd_create_immed_int(@intCast(site), c.OPSZ_4)));
+    const cur = c.opnd_create_base_disp(rp, c.DR_REG_NULL, 0, 0, c.OPSZ_8);
+    ins(bb, where, c.instr_create_1dst_2src(dc, c.OP_add, cur, c.opnd_create_immed_int(1, c.OPSZ_1), cur));
+    _ = c.drreg_unreserve_aflags(dc, bb, where);
+    _ = c.drreg_unreserve_register(dc, bb, where, rc);
+    _ = c.drreg_unreserve_register(dc, bb, where, rp);
+    _ = c.drreg_unreserve_register(dc, bb, where, rv);
+}
+
+// ---------------------------------------------------------------------------
 // client thread
 
 var exiting: u32 = 0;
@@ -1493,6 +1887,12 @@ fn clientThread(_: ?*anyopaque) callconv(.c) void {
         }
         Session.store(&session.dropped_samples, dropped);
         resolveStackTops();
+        {
+            lock.lock();
+            defer lock.unlock();
+            consumeDataRings();
+            publishSites();
+        }
         pollFocusRequests();
         {
             lock.lock();
@@ -1513,6 +1913,9 @@ fn clientThread(_: ?*anyopaque) callconv(.c) void {
 // setup / teardown
 
 fn eventExit() callconv(.c) void {
+    // Stop sampling first: a SIGPROF arriving once DynamoRIO stops handling
+    // signals would kill the process (exit status 155).
+    _ = c.dr_set_itimer(c.ITIMER_PROF, 0, null);
     @atomicStore(u32, &exiting, 1, .release);
     var waited: u32 = 0;
     while (@atomicLoad(u32, &parked, .acquire) == 0 and waited < 5000) : (waited += 5) c.dr_sleep(5);
@@ -1531,6 +1934,7 @@ fn eventExit() callconv(.c) void {
     freeAll();
 
     _ = c.drsym_exit();
+    c.drutil_exit();
     c.drx_exit();
     _ = c.drreg_exit();
     c.drmgr_exit();
@@ -1584,6 +1988,15 @@ fn freeAll() void {
     thread_counters.deinit(gpa);
     for (thread_infos.items) |t| gpa.destroy(t);
     thread_infos.deinit(gpa);
+    for (data_rings.items) |r| freeRing(r);
+    data_rings.deinit(gpa);
+    for (site_recs.items) |r| {
+        r.values.deinit(gpa);
+        r.lines.deinit(gpa);
+        gpa.destroy(r);
+    }
+    site_recs.deinit(gpa);
+    site_index.deinit(gpa);
     _ = c.dr_raw_mem_free(retired_counters, counters_size);
     _ = c.dr_raw_tls_cfree(tls_offs, n_tls_slots);
     c.dr_mutex_destroy(lock.m);
@@ -1621,6 +2034,7 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     retired_counters = allocCounters();
     if (c.drx_init() == 0) fail("drx_init failed", .{});
     if (c.drsym_init(0) != c.DRSYM_SUCCESS) fail("drsym_init failed", .{});
+    if (c.drutil_init() == 0) fail("drutil_init failed", .{});
     c.dr_track_where_am_i();
     c.disassemble_set_syntax(c.DR_DISASM_INTEL);
     lock.init();
@@ -1649,6 +2063,9 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     c.dr_register_exit_event(eventExit);
     c.dr_register_end_trace_event(eventEndTrace);
     c.dr_register_trace_event(eventTrace);
+    c.dr_register_signal_event(eventSignal);
+    c.dr_register_filter_syscall_event(eventFilterSyscall);
+    if (c.drmgr_register_pre_syscall_event(eventPreSyscall) == 0) fail("failed to register pre-syscall event", .{});
     if (c.drmgr_register_thread_init_event(eventThreadInit) == 0) fail("failed to register thread init event", .{});
     if (c.drmgr_register_thread_exit_event(eventThreadExit) == 0) fail("failed to register thread exit event", .{});
     if (c.drmgr_register_bb_instrumentation_event(eventAnalysis, eventAppInstruction, null) == 0) fail("failed to register bb instrumentation event", .{});

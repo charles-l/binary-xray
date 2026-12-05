@@ -11,12 +11,13 @@
 //!  * client thread, as blocks of the focused function get built: bbs, bb_lines, branches
 //!  * client thread, when a function is first focused: insns
 //!  * client thread, summing per-thread counters: bb_counts, branch_taken
-//!  * viewers: focus_request, focus_name/focus_name_seq
+//!  * client thread, from the data records of focused code: sites
+//!  * viewers: focus_request, focus_name/focus_name_seq, dataflow_request
 const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 7;
+pub const version: u32 = 8;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -31,6 +32,9 @@ pub const max_stacks = 1 << 15;
 /// frames kept per sampled call stack (innermost first)
 pub const max_depth = 24;
 pub const max_branches = 1 << 16;
+pub const max_sites = 1 << 13;
+/// most common values (or strides) kept per dataflow site
+pub const top_k = 6;
 pub const path_len = 256;
 pub const name_len = 120;
 
@@ -90,6 +94,45 @@ pub const BbLine = extern struct {
     /// the inlined call this line's code came from (an id unique within the
     /// function), or `none`: a function inlined twice runs once per copy
     site: u32,
+};
+
+pub const SiteKind = enum(u8) {
+    /// an argument register at function entry (`arg` = 0..5: rdi, rsi, rdx, rcx, r8, r9)
+    arg,
+    /// the divisor of a div/idiv
+    divisor,
+    /// the address of a load or store (`arg` = access size in bytes)
+    load,
+    store,
+};
+
+/// Dataflow profile of one place in focused code, from a sample of its
+/// executions (the records the client thread got to; see libbx).
+pub const Site = extern struct {
+    /// the instruction (for arguments: the function's entry)
+    addr: u64,
+    /// the (out-of-line) function it belongs to
+    func: u32,
+    kind: SiteKind,
+    arg: u8,
+    _pad: [2]u8 = @splat(0),
+    /// executions seen
+    events: u64,
+    /// most common values (arg, divisor) or strides between consecutive
+    /// accesses by one thread (load, store; as i64), most common first
+    values: [top_k]u64,
+    counts: [top_k]u64,
+    /// distinct values or strides seen (capped at `distinct_cap`)
+    distinct: u32,
+    /// whether `lines` hit its cap
+    lines_capped: u32,
+    /// distinct 64-byte lines touched (load, store)
+    lines: u64,
+    min_addr: u64,
+    max_addr: u64,
+
+    pub const distinct_cap = 256;
+    pub const lines_cap = 1 << 16;
 };
 
 /// A distinct sampled call stack, as functions (indexes into `funcs`,
@@ -174,6 +217,10 @@ pub const Session = extern struct {
     focus_name_ack: u32,
     focus_name_found: u32,
     focus_name: [name_len]u8,
+    /// viewer → client: 1 to also profile the focused code's data (see Site)
+    dataflow_request: u32,
+    /// client → viewer: whether that's in effect
+    dataflow_current: u32,
 
     n_modules: u32,
     n_files: u32,
@@ -183,6 +230,7 @@ pub const Session = extern struct {
     n_insns: u32,
     n_stacks: u32,
     n_branches: u32,
+    n_sites: u32,
 
     modules: [max_modules]Module,
     files: [max_files]File,
@@ -199,6 +247,7 @@ pub const Session = extern struct {
     branches: [max_branches]Branch,
     /// times each conditional branch was taken (copied out by the client thread)
     branch_taken: [max_branches]u64 align(64),
+    sites: [max_sites]Site,
 
     // ---- atomic helpers ----
 
@@ -320,6 +369,10 @@ pub const Session = extern struct {
 
     pub fn requestFocus(s: *Session, func: ?u32) void {
         store(&s.focus_request, if (func) |f| f + 1 else 0);
+    }
+
+    pub fn requestDataflow(s: *Session, on: bool) void {
+        store(&s.dataflow_request, @intFromBool(on));
     }
 
     pub fn currentFocus(s: *const Session) ?u32 {

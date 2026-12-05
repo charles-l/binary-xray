@@ -5,3 +5,5 @@
 #include "drreg.h"
 #include "drx.h"
 #include "drsyms.h"
+#include "drutil.h"
+#include "drvector.h"

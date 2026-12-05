@@ -7,12 +7,13 @@ const std = @import("std");
 const shm = @import("shm");
 const view = @import("view");
 const c = @import("c");
+const cfg = @import("cfg");
 
 const Session = shm.Session;
 const Allocator = std.mem.Allocator;
 
 const usage =
-    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm]] [--callers|--callees FUNCTION]
+    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm] [--dataflow]] [--callers|--callees FUNCTION]
     \\                            [--wait SECONDS] [-n ROWS]]
     \\
     \\Attaches to the newest running `drrun -c libbx.so` session (or PID's).
@@ -23,12 +24,13 @@ const usage =
     \\  --wait SECONDS  (with --dump) how long to measure for (default 1)
     \\  -n ROWS         (with --dump) how many functions to list (default 20)
     \\  --disasm        (with --focus) also print its annotated disassembly
+    \\  --dataflow      (with --focus) also profile the values and addresses it works on
     \\  --callers NAME  (with --dump) also print who calls NAME (sampled call paths)
     \\  --callees NAME  (with --dump) also print what NAME calls
     \\
     \\keys: up/down/j/k move, pgup/pgdn page, enter focus function (exact line counts),
     \\      c callers/callees of the function, b/esc/left back, d toggle disassembly,
-    \\      s cycle sort (recent/total/inclusive), q quit
+    \\      v toggle dataflow profiling, s cycle sort (recent/total/inclusive), q quit
     \\
 ;
 
@@ -39,6 +41,7 @@ const Args = struct {
     wait_s: f64 = 1,
     rows: usize = 20,
     disasm: bool = false,
+    dataflow: bool = false,
     tree: ?struct { name: []const u8, dir: view.Direction } = null,
 };
 
@@ -61,6 +64,8 @@ fn parseArgs(init: std.process.Init) Args {
         } else if (std.mem.eql(u8, arg, "--callers") or std.mem.eql(u8, arg, "--callees")) {
             const name = it.next() orelse die("{s} needs a function name", .{arg});
             a.tree = .{ .name = name, .dir = if (std.mem.eql(u8, arg, "--callers")) .callers else .callees };
+        } else if (std.mem.eql(u8, arg, "--dataflow")) {
+            a.dataflow = true;
         } else if (std.mem.eql(u8, arg, "--disasm")) {
             a.disasm = true;
         } else if (std.mem.eql(u8, arg, "--dump")) {
@@ -265,13 +270,18 @@ fn fmtCount(buf: []u8, n: f64) []const u8 {
 /// "loop 8000×/entry", "taken 33%" for instruction `k` of the focused code.
 fn insnNote(buf: []u8, m: *const Model, k: usize) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    for (m.loops.items) |l| if (l.header == k) {
+    for (m.loops.items) |l| if (l.header == k and l.iterationsPerEntry() >= 1.05) {
         w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
     };
     for (m.branches.items) |b| if (b.insn == k and b.runs > 0) {
         w.print("taken {d:.1}%", .{100 * b.takenFraction()}) catch {};
     };
-    return std.mem.trimEnd(u8, w.buffered(), " ");
+    if (m.lines_for) |f| {
+        const owner = view.blockOwner(m.s, f);
+        const insns = m.s.funcInsns(owner);
+        if (k < insns.len) insnSiteNotes(&w, m.s, owner, insns[k].addr);
+    }
+    return std.mem.trim(u8, w.buffered(), " ");
 }
 
 /// The same for source line `line` of `file`: its loops, and its conditional
@@ -280,7 +290,7 @@ fn lineNote(buf: []u8, m: *const Model, insns: []const shm.Insn, file: u32, line
     var w: std.Io.Writer = .fixed(buf);
     for (m.loops.items) |l| {
         const h = insns[loopLineInsn(insns, l.header)];
-        if (h.file == file and h.line == line) w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
+        if (h.file == file and h.line == line and l.iterationsPerEntry() >= 1.05) w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
     }
     var n: usize = 0;
     for (m.branches.items) |b| {
@@ -289,7 +299,11 @@ fn lineNote(buf: []u8, m: *const Model, insns: []const shm.Insn, file: u32, line
         w.print("{s}{d:.0}%", .{ if (n == 0) "branch taken " else "/", 100 * b.takenFraction() }) catch {};
         n += 1;
     }
-    return std.mem.trimEnd(u8, w.buffered(), " ");
+    if (m.lines_for) |f| {
+        w.writeAll("  ") catch {};
+        lineSiteNotes(&w, m.s, insns, view.blockOwner(m.s, f), file, line);
+    }
+    return std.mem.trim(u8, w.buffered(), " ");
 }
 
 /// The instruction whose source line a loop is shown on: its header, or if
@@ -310,6 +324,96 @@ fn fmtIters(x: f64) []const u8 {
     };
     if (x >= 100) return std.fmt.bufPrint(&S.buf, "{d:.0}", .{x}) catch "";
     return std.fmt.bufPrint(&S.buf, "{d:.1}", .{x}) catch "";
+}
+
+// ---------------------------------------------------------------------------
+// dataflow notes (sites of the focused code, see shm.Site)
+
+const arg_names = [_][]const u8{ "rdi", "rsi", "rdx", "rcx", "r8", "r9" };
+
+fn humanBytes(buf: []u8, n: u64) []const u8 {
+    const f: f64 = @floatFromInt(n);
+    if (n >= 1 << 30) return std.fmt.bufPrint(buf, "{d:.1} GB", .{f / (1 << 30)}) catch "";
+    if (n >= 1 << 20) return std.fmt.bufPrint(buf, "{d:.1} MB", .{f / (1 << 20)}) catch "";
+    if (n >= 1 << 10) return std.fmt.bufPrint(buf, "{d:.1} KB", .{f / (1 << 10)}) catch "";
+    return std.fmt.bufPrint(buf, "{d} B", .{n}) catch "";
+}
+
+/// "÷3 100%", "ld stride +8, 1.2 MB", "rdi 8000 100%" ...
+fn siteNote(w: *std.Io.Writer, st: *const shm.Site) void {
+    const events = Session.load(&st.events);
+    if (events == 0) return;
+    const ev: f64 = @floatFromInt(events);
+    const top = Session.load(&st.values[0]);
+    const share = @as(f64, @floatFromInt(Session.load(&st.counts[0]))) / ev;
+    const distinct = Session.load(&st.distinct);
+    switch (st.kind) {
+        .arg, .divisor => {
+            if (st.kind == .arg) w.print("{s} ", .{arg_names[@min(st.arg, 5)]}) catch {} else w.writeAll("÷") catch {};
+            w.print("{d} {d:.0}%", .{ top, 100 * share }) catch {};
+            if (distinct > 1) {
+                const second = Session.load(&st.counts[1]);
+                if (second > 0) w.print(" {d} {d:.0}%", .{ Session.load(&st.values[1]), 100 * @as(f64, @floatFromInt(second)) / ev }) catch {};
+                if (distinct > 2) w.print(" (+{d}{s} more)", .{ distinct - 2, if (distinct >= shm.Site.distinct_cap) "+" else "" }) catch {};
+            }
+        },
+        .load, .store => {
+            w.print("{s}{d} ", .{ if (st.kind == .load) "ld" else "st", st.arg }) catch {};
+            const stride: i64 = @bitCast(top);
+            if (events < 2 or Session.load(&st.counts[0]) == 0) {
+                w.writeAll("?") catch {};
+            } else if (share >= 0.8) {
+                if (stride == 0) w.writeAll("same address") catch {} else w.print("stride {s}{d}", .{ if (stride > 0) "+" else "", stride }) catch {};
+            } else {
+                const share2 = @as(f64, @floatFromInt(Session.load(&st.counts[1]))) / ev;
+                const stride2: i64 = @bitCast(Session.load(&st.values[1]));
+                if (share + share2 >= 0.8) {
+                    w.print("strides {s}{d} {d:.0}% {s}{d} {d:.0}%", .{ if (stride > 0) "+" else "", stride, 100 * share, if (stride2 > 0) "+" else "", stride2, 100 * share2 }) catch {};
+                } else {
+                    w.print("irregular (stride {s}{d} {d:.0}%)", .{ if (stride > 0) "+" else "", stride, 100 * share }) catch {};
+                }
+            }
+            var b: [16]u8 = undefined;
+            const lines = Session.load(&st.lines);
+            w.print(", {s}{s}", .{ if (Session.load(&st.lines_capped) != 0) "≥" else "", humanBytes(&b, lines * 64) }) catch {};
+        },
+    }
+}
+
+/// Notes of the sites on a source line of the focused code.
+fn lineSiteNotes(w: *std.Io.Writer, s: *const Session, insns: []const shm.Insn, owner: u32, file: u32, line: u32) void {
+    var first = true;
+    for (s.sites[0..@min(Session.load(&s.n_sites), shm.max_sites)]) |*st| {
+        if (st.func != owner or st.kind == .arg) continue;
+        const k = cfg.index(insns, st.addr) orelse continue;
+        if (insns[k].file != file or insns[k].line != line) continue;
+        if (Session.load(&st.events) == 0) continue;
+        w.writeAll(if (first) "" else "  ") catch {};
+        siteNote(w, st);
+        first = false;
+    }
+}
+
+/// Notes of the sites at one instruction.
+fn insnSiteNotes(w: *std.Io.Writer, s: *const Session, owner: u32, addr: u64) void {
+    for (s.sites[0..@min(Session.load(&s.n_sites), shm.max_sites)]) |*st| {
+        if (st.func != owner or st.addr != addr or Session.load(&st.events) == 0) continue;
+        w.writeAll("  ") catch {};
+        siteNote(w, st);
+    }
+}
+
+/// "args: rdi 8000 100%  rsi ..." for the entry of `owner`, or "".
+fn argsSummary(buf: []u8, s: *const Session, owner: u32) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var any = false;
+    for (s.sites[0..@min(Session.load(&s.n_sites), shm.max_sites)]) |*st| {
+        if (st.func != owner or st.kind != .arg or Session.load(&st.events) == 0) continue;
+        w.writeAll(if (any) "  " else "args: ") catch {};
+        siteNote(&w, st);
+        any = true;
+    }
+    return w.buffered();
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +484,11 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         // wait for the client to apply it
         var waited: u32 = 0;
         while (s.currentFocus() != focused and waited < 2000) : (waited += 10) try io.sleep(.fromMilliseconds(10), .awake);
+        if (a.dataflow) {
+            s.requestDataflow(true);
+            waited = 0;
+            while (Session.load(&s.dataflow_current) == 0 and waited < 2000) : (waited += 10) try io.sleep(.fromMilliseconds(10), .awake);
+        }
     }
 
     // Two snapshots `wait` apart, with the second at full weight: the rates are
@@ -424,13 +533,15 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
             const line = f.first_line + @as(u32, @intCast(k));
             try out.print(gpa, "{d:>6} {d:>10.0} {d:>12} {d:>8}  ", .{ line, m.exec_rates.rate.items[k], n, m.line_samples.items[k] });
             if (src) |sr| _ = try appendClipped(&out, gpa, sr.line(line), 100);
-            var nb: [128]u8 = undefined;
+            var nb: [512]u8 = undefined;
             const note = lineNote(&nb, &m, s.funcInsns(view.blockOwner(s, fi)), f.file, line);
             if (note.len > 0) try out.print(gpa, "   [{s}]", .{note});
             try out.append(gpa, '\n');
         }
+        if (a.dataflow) try dumpSites(gpa, s, fi, &out);
         try dumpCalls(gpa, s, &m, fi, &out);
         if (a.disasm) try dumpDisasm(gpa, io, s, &m, fi, &out);
+        if (a.dataflow) s.requestDataflow(false);
         s.requestFocus(null);
     }
     writeAll(out.items);
@@ -492,6 +603,30 @@ fn dumpCalls(gpa: Allocator, s: *const Session, m: *const Model, fi: u32, out: *
     }
 }
 
+/// The focused code's dataflow sites, line by line.
+fn dumpSites(gpa: Allocator, s: *const Session, fi: u32, out: *std.ArrayList(u8)) !void {
+    const owner = view.blockOwner(s, fi);
+    const insns = s.funcInsns(owner);
+    try out.print(gpa, "\ndataflow of {s} (a sample of executions):\n", .{s.funcName(owner)});
+    var buf: [1024]u8 = undefined;
+    const args = argsSummary(&buf, s, owner);
+    if (args.len > 0) try out.print(gpa, "  {s}\n", .{args});
+    for (s.sites[0..@min(Session.load(&s.n_sites), shm.max_sites)]) |*st| {
+        if (st.func != owner or st.kind == .arg or Session.load(&st.events) == 0) continue;
+        const k = cfg.index(insns, st.addr) orelse continue;
+        var w: std.Io.Writer = .fixed(&buf);
+        siteNote(&w, st);
+        try out.print(gpa, "  +{x:0>4} {s}:{d}  {d:>9} seen  {s:<40}  {s}\n", .{
+            st.addr - s.funcs[owner].start,
+            std.fs.path.basename(s.filePath(insns[k].file)),
+            insns[k].line,
+            Session.load(&st.events),
+            shm.cstr(&insns[k].text),
+            w.buffered(),
+        });
+    }
+}
+
 fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi: u32, out: *std.ArrayList(u8)) !void {
     const owner = view.blockOwner(s, fi);
     const insns = s.funcInsns(owner);
@@ -518,7 +653,7 @@ fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi
             try out.appendSlice(gpa, insnCols(&buf, start, &insns[k], rate, execs, s.pcSamples(insns[k].addr)));
             try out.appendSlice(gpa, "    ");
             _ = try appendClipped(out, gpa, shm.cstr(&insns[k].text), 100);
-            var nb: [128]u8 = undefined;
+            var nb: [512]u8 = undefined;
             const note = insnNote(&nb, m, k);
             if (note.len > 0) try out.print(gpa, "   [{s}]", .{note});
             try out.append(gpa, '\n');
@@ -555,7 +690,7 @@ fn termSize() struct { rows: usize, cols: usize } {
     return .{ .rows = 24, .cols = 80 };
 }
 
-const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm, tree };
+const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm, tree, dataflow };
 
 fn readKeys(buf: []Key) []Key {
     var bytes: [64]u8 = undefined;
@@ -597,6 +732,7 @@ fn readKeys(buf: []Key) []Key {
             's' => .sort,
             'd' => .disasm,
             'c' => .tree,
+            'v' => .dataflow,
             else => .none,
         };
         k += 1;
@@ -616,6 +752,7 @@ const Ui = struct {
     src_file: u32 = shm.none,
     /// in the line view: show the annotated disassembly instead
     disasm: bool = false,
+    dataflow: bool = false,
     tree: ?struct { name: []const u8, dir: view.Direction } = null,
     srcs: Sources = .{},
     dis_rows: std.ArrayList(DisRow) = .empty,
@@ -646,6 +783,7 @@ const Ui = struct {
                 ui.tree_sel = 0;
                 ui.tree_top = 0;
             },
+            .dataflow => if (ui.in_lines) s.requestDataflow(Session.load(&s.dataflow_request) == 0),
             .disasm => if (ui.in_lines) {
                 ui.disasm = !ui.disasm;
                 ui.line_top = 0;
@@ -884,7 +1022,7 @@ const Ui = struct {
                         used += 14;
                     }
                     used += try appendClipped(out, gpa, shm.cstr(&insns[k].text), w -| used);
-                    var nb: [128]u8 = undefined;
+                    var nb: [512]u8 = undefined;
                     const note = insnNote(&nb, m, k);
                     if (note.len > 0) {
                         try out.appendSlice(gpa, "\x1b[0;33m");
@@ -913,9 +1051,11 @@ const Ui = struct {
             ui.src_file = f.file;
         }
 
-        var help: [512]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   d: disassembly   b/esc: back", .{
-            s.funcName(fi), s.filePath(f.file), f.first_line, f.last_line, view.instrumentedBlocks(s, fi),
+        var help: [1024]u8 = undefined;
+        var args_buf: [512]u8 = undefined;
+        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   d: disassembly   v: dataflow {s}   b/esc: back   {s}", .{
+            s.funcName(fi),                                              s.filePath(f.file),                                f.first_line, f.last_line, view.instrumentedBlocks(s, fi),
+            if (Session.load(&s.dataflow_current) != 0) "on" else "off", argsSummary(&args_buf, s, view.blockOwner(s, fi)),
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
         _ = try appendClipped(out, gpa, hl, w);
@@ -966,7 +1106,7 @@ const Ui = struct {
             }
             if (ui.src) |sr| used += try appendClipped(out, gpa, sr.line(line_no), w -| used);
             if (in_func and execs > 0) {
-                var nb: [128]u8 = undefined;
+                var nb: [512]u8 = undefined;
                 const note = lineNote(&nb, m, s.funcInsns(view.blockOwner(s, fi)), f.file, line_no);
                 if (note.len > 0) {
                     try out.appendSlice(gpa, "\x1b[0;33m");

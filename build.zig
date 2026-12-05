@@ -53,7 +53,9 @@ pub fn build(b: *std.Build) void {
         lib_mod.addLibraryPath(.{ .cwd_relative = dr_ext_lib });
         lib_mod.addRPath(.{ .cwd_relative = dr_ext_lib });
         lib_mod.linkSystemLibrary("drmgr", .{ .use_pkg_config = .no });
-        for ([_][]const u8{ "drsyms", "drx", "drreg" }) |name| lib_mod.linkSystemLibrary(name, .{ .use_pkg_config = .no });
+        for ([_][]const u8{ "drsyms", "drx", "drreg", "drutil" }) |name| lib_mod.linkSystemLibrary(name, .{ .use_pkg_config = .no });
+        // drvector (static only)
+        lib_mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dr_ext_lib, "libdrcontainers.a" }) });
 
         const lib = b.addLibrary(.{ .name = "bx", .linkage = .dynamic, .root_module = lib_mod });
         b.installArtifact(lib);
@@ -82,6 +84,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c", .module = tui_c.createModule() },
             .{ .name = "shm", .module = viewer_shm },
             .{ .name = "view", .module = view_mod },
+            .{ .name = "cfg", .module = viewer_cfg },
         },
     });
     const tui = b.addExecutable(.{ .name = "bxtop", .root_module = tui_mod });
