@@ -15,7 +15,7 @@ const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 3;
+pub const version: u32 = 4;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -47,6 +47,9 @@ pub const Func = extern struct {
     module: u32,
     /// index into `files`, or `none`
     file: u32,
+    /// For code inlined into another function, that function's index (and
+    /// `start`/`end` are its range); `none` for an out-of-line function.
+    inlined_into: u32,
     /// source line range covered by the function's line table (0 if unknown)
     first_line: u32,
     last_line: u32,
@@ -61,6 +64,9 @@ pub const LineSlot = extern struct {
 
 pub const Bb = extern struct {
     start: u64,
+    /// one past its last instruction
+    end: u64,
+    /// the (out-of-line) function it belongs to
     func: u32,
     _pad: u32 = 0,
 };
@@ -69,6 +75,9 @@ pub const BbLine = extern struct {
     bb: u32,
     file: u32,
     line: u32,
+    /// the inlined call this line's code came from (an id unique within the
+    /// function), or `none`: a function inlined twice runs once per copy
+    site: u32,
 };
 
 pub const Session = extern struct {

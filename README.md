@@ -74,3 +74,6 @@ drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
 * **Exact counts, for one function at a time:** focusing a function uses DynamoRIO to inject inline 
   counter increment instrumentation in all basic blocks of the function. A line's count is that of 
   the hottest block containing one of its statements, as in gcov.
+* **Inlined code:** the binary's DWARF says which code was inlined from which function, so
+  optimized builds still show `heavy` (as `heavy (inlined into worker)`), and focusing it
+  counts its lines exactly; a line inlined into several places adds up over its copies.

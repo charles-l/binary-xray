@@ -151,10 +151,13 @@ const Model = struct {
 };
 
 fn location(buf: []u8, s: *const Session, f: *const shm.Func) []const u8 {
-    if (f.file != shm.none) {
-        return std.fmt.bufPrint(buf, "{s}:{d}", .{ std.fs.path.basename(s.filePath(f.file)), f.first_line }) catch buf;
-    }
-    return std.fmt.bufPrint(buf, "{s}", .{std.fs.path.basename(s.modulePath(f.module))}) catch buf;
+    const where = if (f.file != shm.none)
+        std.fmt.bufPrint(buf, "{s}:{d}", .{ std.fs.path.basename(s.filePath(f.file)), f.first_line }) catch buf
+    else
+        std.fmt.bufPrint(buf, "{s}", .{std.fs.path.basename(s.modulePath(f.module))}) catch buf;
+    if (f.inlined_into == shm.none) return where;
+    const more = std.fmt.bufPrint(buf[where.len..], " (inlined into {s})", .{s.funcName(f.inlined_into)}) catch "";
+    return buf[0 .. where.len + more.len];
 }
 
 fn pct(part: f64, whole: f64) f64 {
@@ -235,7 +238,7 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
     try out.print(gpa, "{s:>7} {s:>7} {s:>9}  {s:<32} {s}\n", .{ "RECENT", "TOTAL", "SAMPLES", "FUNCTION", "LOCATION" });
     for (m.order.items[0..@min(a.rows, m.order.items.len)]) |i| {
         const f = &s.funcs[i];
-        var loc_buf: [128]u8 = undefined;
+        var loc_buf: [256]u8 = undefined;
         try out.print(gpa, "{d:>6.1}% {d:>6.1}% {d:>9}  {s:<32} {s}\n", .{
             pct(m.rates.rate.items[i], m.total_rate),
             pct(@floatFromInt(m.samples.items[i]), @floatFromInt(total)),
@@ -472,7 +475,7 @@ const Ui = struct {
             const recent = pct(m.rates.rate.items[fi], m.total_rate);
             try out.appendSlice(gpa, if (row == ui.sel) "\x1b[7m" else "");
             var line: [512]u8 = undefined;
-            var loc: [128]u8 = undefined;
+            var loc: [256]u8 = undefined;
             const marker: []const u8 = if (focus == fi) "*" else " ";
             const prefix = std.fmt.bufPrint(&line, "{s} {d:>6.1}% {d:>6.1}% {d:>9}  ", .{
                 marker,

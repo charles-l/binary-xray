@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "dr", .module = dr_c.createModule() },
                 .{ .name = "shm", .module = shmModule(b, client_target, optimize, shm_c) },
+                .{ .name = "dwarf", .module = b.createModule(.{ .root_source_file = b.path("src/dwarf.zig"), .target = client_target, .optimize = optimize }) },
             },
         });
         lib_mod.addIncludePath(.{ .cwd_relative = dr_include });
@@ -127,7 +128,8 @@ pub fn build(b: *std.Build) void {
 
     // ---- tests ----
     const test_step = b.step("test", "Run unit tests");
-    for ([_]*std.Build.Module{ viewer_shm, view_mod }) |mod| {
+    const dwarf_mod = b.createModule(.{ .root_source_file = b.path("src/dwarf.zig"), .target = target, .optimize = optimize });
+    for ([_]*std.Build.Module{ viewer_shm, view_mod, dwarf_mod }) |mod| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 }

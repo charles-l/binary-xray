@@ -57,29 +57,45 @@ pub fn funcSamples(gpa: std.mem.Allocator, s: *const Session, out: *std.ArrayLis
     for (s.publishedFuncs()) |*f| try out.append(gpa, Session.load(&f.samples));
 }
 
+/// The function whose blocks hold `func`'s code: itself, or for inlined code
+/// the function it was inlined into.
+pub fn blockOwner(s: *const Session, func: u32) u32 {
+    const into = s.funcs[func].inlined_into;
+    return if (into == shm.none) func else into;
+}
+
 /// Exact execution counts of the source lines of `func`, from its
 /// instrumented basic blocks. `out[i]` is the count for line `first_line + i`.
-/// A line runs as often as the hottest block containing one of its statement
-/// starts (a `for` line has several: init, condition, increment).
+/// Within one copy of the code, a line runs as often as the hottest block
+/// containing one of its statement starts (a `for` line has several: init,
+/// condition, increment); copies (one per inlined call) add up.
 pub fn lineExecCounts(gpa: std.mem.Allocator, s: *const Session, func: u32, out: *std.ArrayList(u64)) !void {
     const f = &s.funcs[func];
     out.clearRetainingCapacity();
     if (f.file == shm.none or f.last_line < f.first_line) return;
     try out.appendNTimes(gpa, 0, f.last_line - f.first_line + 1);
+    const owner = blockOwner(s, func);
+
+    // (line, site) → max over that copy's blocks
+    var per_site: std.AutoArrayHashMapUnmanaged(struct { u32, u32 }, u64) = .empty;
+    defer per_site.deinit(gpa);
     const n = @min(Session.load(&s.n_bb_lines), shm.max_bb_lines);
     for (s.bb_lines[0..n]) |bl| {
         if (bl.file != f.file or bl.line < f.first_line or bl.line > f.last_line) continue;
-        if (s.bbs[bl.bb].func != func) continue;
-        const slot = &out.items[bl.line - f.first_line];
-        slot.* = @max(slot.*, Session.load(&s.bb_counts[bl.bb]));
+        if (s.bbs[bl.bb].func != owner) continue;
+        const gop = try per_site.getOrPut(gpa, .{ bl.line, bl.site });
+        const count = Session.load(&s.bb_counts[bl.bb]);
+        gop.value_ptr.* = if (gop.found_existing) @max(gop.value_ptr.*, count) else count;
     }
+    for (per_site.keys(), per_site.values()) |k, count| out.items[k[0] - f.first_line] += count;
 }
 
 /// Number of blocks instrumented for `func`.
 pub fn instrumentedBlocks(s: *const Session, func: u32) usize {
+    const owner = blockOwner(s, func);
     var n: usize = 0;
     for (s.bbs[0..@min(Session.load(&s.n_bbs), shm.max_bbs)]) |bb| {
-        if (bb.func == func) n += 1;
+        if (bb.func == owner) n += 1;
     }
     return n;
 }
@@ -177,22 +193,52 @@ test "line exec counts" {
     s.funcs[0].file = 0;
     s.funcs[0].first_line = 10;
     s.funcs[0].last_line = 12;
+    s.funcs[0].inlined_into = shm.none;
+    s.funcs[1].inlined_into = shm.none;
     s.n_bbs = 3;
-    s.bbs[0] = .{ .start = 1, .func = 0 };
-    s.bbs[1] = .{ .start = 2, .func = 0 };
-    s.bbs[2] = .{ .start = 3, .func = 1 };
+    s.bbs[0] = .{ .start = 1, .end = 2, .func = 0 };
+    s.bbs[1] = .{ .start = 2, .end = 3, .func = 0 };
+    s.bbs[2] = .{ .start = 3, .end = 4, .func = 1 };
     s.bb_counts[0] = 5;
     s.bb_counts[1] = 7;
     s.bb_counts[2] = 100;
     s.n_bb_lines = 4;
-    s.bb_lines[0] = .{ .bb = 0, .file = 0, .line = 10 };
-    s.bb_lines[1] = .{ .bb = 0, .file = 0, .line = 11 };
-    s.bb_lines[2] = .{ .bb = 1, .file = 0, .line = 11 };
-    s.bb_lines[3] = .{ .bb = 2, .file = 0, .line = 12 }; // other function
+    s.bb_lines[0] = .{ .bb = 0, .file = 0, .line = 10, .site = shm.none };
+    s.bb_lines[1] = .{ .bb = 0, .file = 0, .line = 11, .site = shm.none };
+    s.bb_lines[2] = .{ .bb = 1, .file = 0, .line = 11, .site = shm.none };
+    s.bb_lines[3] = .{ .bb = 2, .file = 0, .line = 12, .site = shm.none }; // other function
 
     var out: std.ArrayList(u64) = .empty;
     defer out.deinit(gpa);
     try lineExecCounts(gpa, s, 0, &out);
     try std.testing.expectEqualSlices(u64, &.{ 5, 7, 0 }, out.items);
     try std.testing.expectEqual(@as(usize, 2), instrumentedBlocks(s, 0));
+}
+
+test "line exec counts of inlined code add up across copies" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    s.* = std.mem.zeroes(Session);
+    s.n_funcs = 2;
+    // 0: worker (out of line); 1: heavy, inlined into worker twice
+    s.funcs[0] = .{ .start = 0, .end = 100, .samples = 0, .module = 0, .file = 0, .inlined_into = shm.none, .first_line = 40, .last_line = 50, .name = @splat(0) };
+    s.funcs[1] = .{ .start = 0, .end = 100, .samples = 0, .module = 0, .file = 0, .inlined_into = 0, .first_line = 10, .last_line = 11, .name = @splat(0) };
+    s.n_bbs = 3;
+    s.bbs[0] = .{ .start = 1, .end = 2, .func = 0 };
+    s.bbs[1] = .{ .start = 2, .end = 3, .func = 0 };
+    s.bbs[2] = .{ .start = 3, .end = 4, .func = 0 };
+    s.bb_counts[0] = 5; // copy A of line 10
+    s.bb_counts[1] = 7; // copy A of line 10 again (e.g. loop header): max
+    s.bb_counts[2] = 3; // copy B of line 10: adds
+    s.n_bb_lines = 3;
+    s.bb_lines[0] = .{ .bb = 0, .file = 0, .line = 10, .site = 1 };
+    s.bb_lines[1] = .{ .bb = 1, .file = 0, .line = 10, .site = 1 };
+    s.bb_lines[2] = .{ .bb = 2, .file = 0, .line = 10, .site = 2 };
+
+    var out: std.ArrayList(u64) = .empty;
+    defer out.deinit(gpa);
+    try lineExecCounts(gpa, s, 1, &out);
+    try std.testing.expectEqualSlices(u64, &.{ 10, 0 }, out.items);
+    try std.testing.expectEqual(@as(usize, 3), instrumentedBlocks(s, 1));
 }

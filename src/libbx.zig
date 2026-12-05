@@ -9,9 +9,11 @@
 //! ring, symbolizes the tags (per-module symbol and line tables, loaded once)
 //! and publishes per-function and per-line sample counts in shared memory.
 //! Traces are kept within one function so tags attribute samples correctly.
+//! Code inlined from other functions (per the binary's DWARF, see dwarf.zig)
+//! is attributed to the inlined function.
 //!
-//! Focus: when a viewer asks for a function, the next app thread to enter any
-//! function flushes it from the code cache (see FlushState); its basic blocks
+//! Focus: when a viewer asks for a function, the next app thread to start a
+//! trace (any hot loop) flushes it from the code cache (see FlushState); its basic blocks
 //! are then rebuilt with an inline counter increment into per-thread counter
 //! arrays, and the bb → source line mapping is published. The client thread
 //! sums the counters into shared memory so viewers can show exact per-line
@@ -19,6 +21,7 @@
 const std = @import("std");
 const c = @import("dr");
 const shm = @import("shm");
+const dwarf = @import("dwarf");
 
 const assert = std.debug.assert;
 const Session = shm.Session;
@@ -147,6 +150,11 @@ const FuncSym = struct {
     name: [:0]const u8,
     /// index in the shared funcs table, or `none` while unpublished
     published: u32 = none,
+    /// For code inlined into another function: that (out-of-line) function,
+    /// whose range `start`/`end` repeat, and the inlined function's name
+    /// (index into the module's dwarf strings).
+    real: ?*FuncSym = null,
+    inline_name: u32 = none,
 };
 
 const Row = struct {
@@ -166,6 +174,15 @@ const ModInfo = struct {
     file_published: []u32, // module-local → shared file index
     /// pseudo-function covering code with no symbol
     unknown: FuncSym,
+    /// inlined calls, from the module's DWARF (link-time addresses)
+    inl: dwarf.Inlines = .{},
+    /// runtime address - link-time address
+    bias: u64 = 0,
+
+    /// innermost inlined call covering `pc`
+    fn inlineAt(m: *const ModInfo, pc: u64) ?u32 {
+        return m.inl.lookup(pc -% m.bias);
+    }
 
     fn findFunc(m: *ModInfo, pc: u64) *FuncSym {
         var lo: usize = 0;
@@ -176,6 +193,16 @@ const ModInfo = struct {
         }
         if (lo > 0 and pc < m.funcs[lo - 1].end) return &m.funcs[lo - 1];
         return &m.unknown;
+    }
+
+    fn firstRowAtOrAfter(m: *const ModInfo, addr: u64) usize {
+        var lo: usize = 0;
+        var hi: usize = m.rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (m.rows[mid].addr < addr) lo = mid + 1 else hi = mid;
+        }
+        return lo;
     }
 
     /// index of the line-table row covering `pc`, if any
@@ -227,8 +254,54 @@ fn publishModuleFile(m: *ModInfo, local: u32) u32 {
     return m.file_published[local];
 }
 
+/// (out-of-line function start, inlined function name) → its inlined code there
+var inline_syms: std.AutoHashMapUnmanaged(struct { u64, u32 }, *FuncSym) = .empty;
+
+/// The function `pc` belongs to: the innermost function inlined there, or
+/// the out-of-line function. Caller holds `lock`.
+fn symFor(m: *ModInfo, pc: u64) *FuncSym {
+    const real = m.findFunc(pc);
+    if (real == &m.unknown) return real;
+    const node = m.inlineAt(pc) orelse return real;
+    return inlineSym(m, real, m.inl.nodes[node].name) orelse real;
+}
+
+fn inlineSym(m: *ModInfo, real: *FuncSym, name: u32) ?*FuncSym {
+    const gop = inline_syms.getOrPut(gpa, .{ real.start, name }) catch return null;
+    if (gop.found_existing) return gop.value_ptr.*;
+    const sym = gpa.create(FuncSym) catch {
+        _ = inline_syms.remove(.{ real.start, name });
+        return null;
+    };
+    const owned = gpa.dupeSentinel(u8, m.inl.strings[name], 0) catch {
+        gpa.destroy(sym);
+        _ = inline_syms.remove(.{ real.start, name });
+        return null;
+    };
+    sym.* = .{
+        .start = real.start,
+        .end = real.end,
+        .name = owned,
+        .real = real,
+        .inline_name = name,
+    };
+    gop.value_ptr.* = sym;
+    return sym;
+}
+
+/// Whether `row` is code of `sym` itself (for inlined code: innermost inlined
+/// call is `sym`'s; for an out-of-line function: not inlined code).
+fn rowIsOwn(m: *const ModInfo, sym: *const FuncSym, addr: u64) bool {
+    const node = m.inlineAt(addr);
+    if (sym.real == null) return node == null;
+    return node != null and m.inl.nodes[node.?].name == sym.inline_name;
+}
+
 fn publishFunc(m: *ModInfo, sym: *FuncSym) u32 {
     if (sym.published != none) return sym.published;
+    // inlined code is counted as part of the function it was inlined into
+    const inlined_into = if (sym.real) |r| publishFunc(m, r) else none;
+    if (sym.real != null and inlined_into == none) return none;
     const n = session.n_funcs;
     if (n >= shm.max_funcs) return none;
 
@@ -238,20 +311,28 @@ fn publishFunc(m: *ModInfo, sym: *FuncSym) u32 {
     f.end = sym.end;
     f.module = m.index;
     f.file = none;
+    f.inlined_into = inlined_into;
     shm.setCstr(&f.name, sym.name);
 
     // The function's source file is the one its first attributed instruction
-    // comes from; its line span covers the rows from that file.
+    // comes from; its line span covers the rows from that file. Code inlined
+    // into it doesn't count (it comes from elsewhere), and for inlined code
+    // only the inlined function's own rows do.
     var first_line: u32 = std.math.maxInt(u32);
     var last_line: u32 = 0;
     var local_file: u32 = none;
-    for (m.rows) |row| {
-        if (row.addr < sym.start or row.line == 0) continue;
-        if (row.addr >= sym.end) break;
-        if (local_file == none) local_file = row.file;
-        if (row.file != local_file) continue;
-        first_line = @min(first_line, row.line);
-        last_line = @max(last_line, row.line);
+    // (a function made only of inlined code: fall back to all of its rows)
+    for ([_]bool{ true, false }) |own_only| {
+        for (m.rows[m.firstRowAtOrAfter(sym.start)..]) |row| {
+            if (row.addr >= sym.end) break;
+            if (row.line == 0) continue;
+            if (own_only and !rowIsOwn(m, sym, row.addr)) continue;
+            if (local_file == none) local_file = row.file;
+            if (row.file != local_file) continue;
+            first_line = @min(first_line, row.line);
+            last_line = @max(last_line, row.line);
+        }
+        if (local_file != none or sym.real != null) break;
     }
     if (local_file != none) {
         f.file = publishModuleFile(m, local_file);
@@ -370,6 +451,7 @@ fn loadModule(pc: u64) ?*ModInfo {
         },
     };
     @memset(m.file_published, none);
+    if (data.*.full_path != null) loadInlines(m, data.*.full_path);
     modules.append(gpa, m) catch return null;
 
     const sm = &session.modules[m.index];
@@ -378,17 +460,75 @@ fn loadModule(pc: u64) ?*ModInfo {
     shm.setCstr(&sm.path, path);
     Session.store(&session.n_modules, m.index + 1);
 
-    log("bx: loaded {s}: {} functions, {} line rows\n", .{ path, m.funcs.len, m.rows.len });
+    log("bx: loaded {s}: {} functions, {} line rows, {} inlined calls\n", .{ path, m.funcs.len, m.rows.len, m.inl.nodes.len });
     return m;
 }
 
-fn lookupByName(name: []const u8) ?struct { mod: *ModInfo, sym: *FuncSym } {
-    // main module first, then everything already loaded
+/// Reads the module's inlined calls from its DWARF, if it has any.
+fn loadInlines(m: *ModInfo, path: [*c]const u8) void {
+    const f = c.dr_open_file(path, c.DR_FILE_READ);
+    if (f == -1) return;
+    defer c.dr_close_file(f);
+    var size64: u64 = 0;
+    if (c.dr_file_size(f, &size64) == 0 or size64 == 0) return;
+    var size: usize = @intCast(size64);
+    const map = c.dr_map_file(f, &size, 0, null, c.DR_MEMPROT_READ, c.DR_MAP_PRIVATE) orelse return;
+    defer _ = c.dr_unmap_file(map, size);
+    const bytes = @as([*]const u8, @ptrCast(map))[0..@intCast(size64)];
+    const e = dwarf.Elf.parse(bytes) catch return;
+    m.inl = dwarf.readInlines(gpa, e) catch |err| {
+        log("bx: warning: couldn't read inlined functions of {s}: {s}\n", .{ m.path, @errorName(err) });
+        return;
+    };
+    m.bias = m.base -% e.load_base;
+}
+
+const Hit = struct { mod: *ModInfo, sym: *FuncSym };
+
+/// The function called `name`. A name can have several copies: an
+/// out-of-line one and copies inlined into various callers; prefer the one
+/// with the most samples so far, then the out-of-line one, main module first.
+fn lookupByName(name: []const u8) ?Hit {
+    var best: ?Hit = null;
+    var best_samples: u64 = 0;
+    const consider = struct {
+        fn f(b: *?Hit, bs: *u64, hit: Hit) void {
+            const n = if (hit.sym.published != none) Session.load(&session.funcs[hit.sym.published].samples) else 0;
+            if (b.* == null or n > bs.*) {
+                b.* = hit;
+                bs.* = n;
+            }
+        }
+    }.f;
+
     const main = moduleFor(main_module_base);
-    if (main) |m| for (m.funcs) |*f| if (std.mem.eql(u8, f.name, name)) return .{ .mod = m, .sym = f };
-    for (modules.items) |m| {
-        if (m == main) continue;
-        for (m.funcs) |*f| if (std.mem.eql(u8, f.name, name)) return .{ .mod = m, .sym = f };
+    var order: std.ArrayList(*ModInfo) = .empty;
+    defer order.deinit(gpa);
+    if (main) |m| order.append(gpa, m) catch {};
+    for (modules.items) |m| if (m != main) order.append(gpa, m) catch {};
+
+    for (order.items) |m| {
+        for (m.funcs) |*f| if (std.mem.eql(u8, f.name, name)) consider(&best, &best_samples, .{ .mod = m, .sym = f });
+    }
+    var it = inline_syms.valueIterator();
+    while (it.next()) |s| {
+        if (!std.mem.eql(u8, s.*.name, name)) continue;
+        const m = moduleFor(s.*.start) orelse continue;
+        consider(&best, &best_samples, .{ .mod = m, .sym = s.* });
+    }
+    if (best != null) return best;
+    // only ever inlined, and not sampled yet: its first inlined copy
+    for (order.items) |m| if (lookupInlined(m, name)) |s| return .{ .mod = m, .sym = s };
+    return null;
+}
+
+fn lookupInlined(m: *ModInfo, name: []const u8) ?*FuncSym {
+    for (m.inl.segments) |seg| {
+        const node = m.inl.nodes[seg.node];
+        if (!std.mem.eql(u8, m.inl.strings[node.name], name)) continue;
+        const real = m.findFunc(seg.lo +% m.bias);
+        if (real == &m.unknown) continue;
+        return inlineSym(m, real, node.name);
     }
     return null;
 }
@@ -439,10 +579,13 @@ fn eventThreadInit(drcontext: ?*anyopaque) callconv(.c) void {
 /// Keep traces inside one function. A sample is attributed to the tag of the
 /// fragment it lands in, which for a trace is the trace head; a trace that
 /// continued into a callee would charge the callee's time to the caller.
-/// Traces are built from our instrumented blocks; keep their translations too
-/// (see eventAppInstruction).
+///
+/// Every trace starts with the flush check (see insertFlushCheck). Traces are
+/// built from our instrumented blocks; keep their translations too (see
+/// eventAppInstruction).
 fn eventTrace(drcontext: ?*anyopaque, tag: ?*anyopaque, trace: ?*c.instrlist_t, translating: u8) callconv(.c) c.dr_emit_flags_t {
-    _ = .{ drcontext, tag, trace, translating };
+    _ = translating; // the check is always inserted, so rebuilding reproduces it
+    insertFlushCheck(drcontext, trace, c.instrlist_first(trace), @intFromPtr(tag), flagsDeadAtStart(trace));
     return c.DR_EMIT_STORE_TRANSLATIONS;
 }
 
@@ -466,7 +609,7 @@ fn attributeSample(s: Ring.Slot) void {
     lock.lock();
     defer lock.unlock();
     const m = loadModule(pc) orelse return;
-    const sym = m.findFunc(pc);
+    const sym = symFor(m, pc);
     const f = publishFunc(m, sym);
     if (f == none) return;
     Session.add(&session.funcs[f].samples, 1);
@@ -478,26 +621,30 @@ fn attributeSample(s: Ring.Slot) void {
 // ---------------------------------------------------------------------------
 // focus: exact counting for one function
 //
-// Blocks of the focused function are built with an inline atomic counter;
+// Blocks of the focused function are built with an inline counter increment;
 // everything else runs uninstrumented. Changing focus means flushing the old
 // and new function from the code cache so their blocks get rebuilt.
 //
-// dr_delay_flush_region alone only acts when some thread next builds new code,
-// which a program spinning in hot loops may never do, and dr_flush_region may
-// only be called from app-thread contexts (clean calls, syscall events, ...).
-// So every function-entry block carries a cheap check of `flush_pending`; the
-// first thread to enter a function while a flush is pending claims it and
-// performs it from a clean call. dr_flush_region synchronizes with every
-// thread, so one thread passing any function entry is enough.
+// dr_flush_region may only be called from an app thread in a clean call (or
+// a syscall or nudge event), and dr_delay_flush_region only acts when some
+// thread next builds new code, which a program spinning in a hot loop may
+// never do. (In DynamoRIO 11.3 the signal event may not flush, and a nudge
+// is handled by whichever thread the kernel picks, maybe one blocked
+// forever.) So the start of every trace (DynamoRIO's hot paths: a program
+// spinning in a loop is running one) checks `flush_state`; the first thread
+// to get there while a flush is published claims it and performs it from a
+// clean call. dr_flush_region synchronizes with every thread, so one is enough.
 //
-// The clean call takes no locks: DynamoRIO's flush relocates threads that are
-// suspended inside clean calls, so a thread there must never hold or wait
-// for anything.
+// Where the flags are dead the check is a `cmp` and a `je`; elsewhere it
+// leaves them alone (`mov ecx, [flush_state]; jrcxz`, with
+// rcx saved in a TLS slot), so it fits anywhere and spills nothing. The clean
+// call takes no locks: DynamoRIO's flush relocates threads that are suspended
+// inside clean calls, so a thread there must never hold or wait for anything.
 
 const FlushState = enum(u32) { idle = 0, published = 1, claimed = 2 };
-/// checked inline at function entries (nonzero = not idle)
-var flush_pending: u32 = @backingInt(FlushState.idle);
-/// region to flush, valid while `flush_pending` is `published`
+/// checked inline at trace starts (nonzero = not idle)
+var flush_state: u32 = @backingInt(FlushState.idle);
+/// region to flush, valid while `flush_state` is `published`
 var flush_lo: u64 = 0;
 var flush_hi: u64 = 0;
 /// region waiting to be published (client thread only, under `lock`)
@@ -508,19 +655,110 @@ var want_hi: u64 = 0;
 /// been claimed. Caller holds `lock`.
 fn publishFlush() void {
     if (want_lo >= want_hi) return;
-    if (@atomicLoad(u32, &flush_pending, .acquire) != @backingInt(FlushState.idle)) return;
+    if (@atomicLoad(u32, &flush_state, .acquire) != @backingInt(FlushState.idle)) return;
     flush_lo = want_lo;
     flush_hi = want_hi;
-    // backup: also fires if some thread builds new code first
-    _ = c.dr_delay_flush_region(@ptrFromInt(want_lo), want_hi - want_lo, 0, null);
     want_lo = std.math.maxInt(u64);
     want_hi = 0;
-    @atomicStore(u32, &flush_pending, @backingInt(FlushState.published), .release);
+    @atomicStore(u32, &flush_state, @backingInt(FlushState.published), .release);
 }
 
 fn wantFlush(lo: u64, hi: u64) void {
     want_lo = @min(want_lo, lo);
     want_hi = @max(want_hi, hi);
+}
+
+/// Clean call at trace starts while a flush is pending.
+fn flushCallout(tag: u64) callconv(.c) void {
+    // Only the thread that claims the flush performs it; see FlushState.
+    if (@cmpxchgStrong(u32, &flush_state, @backingInt(FlushState.published), @backingInt(FlushState.claimed), .acq_rel, .acquire) == null) {
+        const lo = flush_lo;
+        const hi = flush_hi;
+        @atomicStore(u32, &flush_state, @backingInt(FlushState.idle), .release);
+        _ = c.dr_flush_region(@ptrFromInt(lo), hi - lo);
+    }
+    // DynamoRIO flushes whole memory regions (typically all of a module's
+    // code), which can free the fragment we're called from, whether we
+    // flushed or another thread that claimed the flush is doing it right
+    // now. So never return into it: restart the trace. None of it has run
+    // yet and the check restores what it used before calling us, so the app
+    // state is exactly the current machine state with pc = the trace's start.
+    const dc = c.dr_get_current_drcontext();
+    var mc: c.dr_mcontext_t = std.mem.zeroes(c.dr_mcontext_t);
+    mc.size = @sizeOf(c.dr_mcontext_t);
+    mc.flags = c.DR_MC_ALL;
+    if (c.dr_get_mcontext(dc, &mc) == 0) fail("dr_get_mcontext failed while flushing", .{});
+    mc.unnamed_9.pc = @ptrFromInt(tag);
+    _ = c.dr_redirect_execution(&mc);
+    fail("dr_redirect_execution returned", .{});
+}
+
+/// Whether the arithmetic flags are dead at the start of `ilist`: written by
+/// its app instructions before any of them reads one (until the first branch).
+fn flagsDeadAtStart(ilist: ?*c.instrlist_t) bool {
+    const read6: u32 = c.EFLAGS_READ_6;
+    var written: u32 = 0; // as read bits
+    var i = c.instrlist_first(ilist);
+    while (i != null) : (i = c.instr_get_next(i)) {
+        if (c.instr_is_app(i) == 0) continue;
+        const f: u32 = c.instr_get_arith_flags(i, c.DR_QUERY_DEFAULT);
+        if (f & read6 & ~written != 0) return false;
+        written |= (f >> 11) & read6; // EFLAGS_WRITE_x == EFLAGS_READ_x << 11
+        if (written == read6) return true;
+        if (c.instr_is_cti(i) != 0) return false;
+    }
+    return false;
+}
+
+/// Insert the flush check before `where` (see the top of this section).
+/// Where the flags are dead it's just
+///
+///       cmp dword [flush_state], 0
+///       je done
+///       <clean call flushCallout(tag)>   (never returns)
+///   done:
+///
+/// and otherwise, leaving the flags alone:
+///
+///       mov [tls scratch], rcx
+///       mov ecx, [flush_state]
+///       jrcxz idle
+///       jmp pending
+///   idle:
+///       mov rcx, [tls scratch]
+///       jmp done
+///   pending:
+///       mov rcx, [tls scratch]
+///       <clean call flushCallout(tag)>
+///   done:
+fn insertFlushCheck(dc: ?*anyopaque, ilist: ?*c.instrlist_t, where: ?*c.instr_t, tag: u64, flags_dead: bool) void {
+    const ins = struct {
+        fn f(l: ?*c.instrlist_t, w: ?*c.instr_t, i: ?*c.instr_t) void {
+            c.instrlist_meta_preinsert(l, w, i);
+        }
+    }.f;
+    const state = c.opnd_create_abs_addr(&flush_state, c.OPSZ_4);
+    const done = c.instr_create_0dst_0src(dc, c.OP_LABEL);
+    if (flags_dead) {
+        ins(ilist, where, c.instr_create_0dst_2src(dc, c.OP_cmp, state, c.opnd_create_immed_int(0, c.OPSZ_4)));
+        ins(ilist, where, c.instr_create_0dst_1src(dc, c.OP_je, c.opnd_create_instr(done)));
+    } else {
+        const scratch = c.opnd_create_far_base_disp(tls_seg, c.DR_REG_NULL, c.DR_REG_NULL, 0, @intCast(tls_offs + tls_scratch), c.OPSZ_8);
+        const rcx = c.opnd_create_reg(c.DR_REG_RCX);
+        const idle = c.instr_create_0dst_0src(dc, c.OP_LABEL);
+        const pending = c.instr_create_0dst_0src(dc, c.OP_LABEL);
+        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_st, scratch, rcx));
+        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, c.opnd_create_reg(c.DR_REG_ECX), state));
+        ins(ilist, where, c.instr_create_0dst_2src(dc, c.OP_jecxz, c.opnd_create_instr(idle), rcx));
+        ins(ilist, where, c.instr_create_0dst_1src(dc, c.OP_jmp, c.opnd_create_instr(pending)));
+        ins(ilist, where, idle);
+        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, rcx, scratch));
+        ins(ilist, where, c.instr_create_0dst_1src(dc, c.OP_jmp, c.opnd_create_instr(done)));
+        ins(ilist, where, pending);
+        ins(ilist, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, rcx, scratch));
+    }
+    c.dr_insert_clean_call(dc, ilist, where, @ptrCast(@constCast(&flushCallout)), 0, 1, c.opnd_create_immed_int(@bitCast(tag), c.OPSZ_8));
+    ins(ilist, where, done);
 }
 
 /// A block of a focused function.
@@ -541,9 +779,11 @@ const BbRec = struct {
 
 const max_counters = 1 << 16;
 const counters_size = max_counters * @sizeOf(u64);
-/// raw TLS slot holding the current thread's counter array
+/// raw TLS slots: the current thread's counter array, then scratch space
+/// for the flush check (see insertFlushCheck)
 var tls_seg: c.reg_id_t = 0;
 var tls_offs: c.uint = 0;
+const tls_scratch = @sizeOf(usize);
 /// counter arrays of live threads (under `lock`)
 var thread_counters: std.ArrayList([*]u64) = .empty;
 /// sums from threads that have exited (under `lock`)
@@ -584,7 +824,6 @@ fn eventThreadExit(drcontext: ?*anyopaque) callconv(.c) void {
 /// How a block was instrumented when built; see eventAppInstruction.
 const Decision = struct {
     counted: bool = false,
-    entry: bool = false,
     func_start: u64 = 0,
 };
 /// (block start << 1 | for_trace) → how it was last built
@@ -637,32 +876,33 @@ fn syncFocus() void {
 /// rows beginning inside it), plus the line of its first instruction. Viewers
 /// take the max over a line's blocks as "times the line ran"; using every line
 /// an instruction belongs to would count a `for` line's init, condition and
-/// increment blocks separately.
+/// increment blocks separately. Each line is tagged with its inlined call
+/// (`site`), as a function inlined twice runs its lines once per copy.
 fn publishBb(f: Focus, rec: *BbRec) void {
     const idx = session.n_bbs;
     if (idx >= shm.max_bbs) return;
-    session.bbs[idx] = .{ .start = rec.start, .func = f.func };
-
     const m = f.mod;
-    var lines: [64]u64 = undefined; // (file << 32) | line
+    // blocks belong to the out-of-line function they're in
+    const owner = if (f.sym.real) |r| publishFunc(m, r) else f.func;
+    if (owner == none) return;
+    session.bbs[idx] = .{ .start = rec.start, .end = rec.end, .func = owner };
+
+    const Key = struct { file: u32, line: u32, site: u32 };
+    var lines: [64]Key = undefined;
     var n: usize = 0;
     // the row covering the block's first instruction...
     if (m.findRow(rec.start)) |row| {
-        lines[0] = (@as(u64, row.file) << 32) | row.line;
+        lines[0] = .{ .file = row.file, .line = row.line, .site = m.inlineAt(rec.start) orelse none };
         n = 1;
     }
     // ...and every row starting inside the block
-    var lo: usize = 0;
-    var hi: usize = m.rows.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (m.rows[mid].addr <= rec.start) lo = mid + 1 else hi = mid;
-    }
-    for (m.rows[lo..]) |row| {
+    for (m.rows[m.firstRowAtOrAfter(rec.start + 1)..]) |row| {
         if (row.addr >= rec.end or n == lines.len) break;
         if (row.line == 0) continue;
-        const key = (@as(u64, row.file) << 32) | row.line;
-        if (std.mem.indexOfScalar(u64, lines[0..n], key) == null) {
+        const key: Key = .{ .file = row.file, .line = row.line, .site = m.inlineAt(row.addr) orelse none };
+        for (lines[0..n]) |l| {
+            if (std.meta.eql(l, key)) break;
+        } else {
             lines[n] = key;
             n += 1;
         }
@@ -673,8 +913,9 @@ fn publishBb(f: Focus, rec: *BbRec) void {
         if (nl >= shm.max_bb_lines) break;
         session.bb_lines[nl] = .{
             .bb = idx,
-            .file = publishModuleFile(m, @intCast(key >> 32)),
-            .line = @truncate(key),
+            .file = publishModuleFile(m, key.file),
+            .line = key.line,
+            .site = key.site,
         };
         Session.store(&session.n_bb_lines, nl + 1);
     }
@@ -717,29 +958,6 @@ fn pollFocusRequests() void {
 
 // ---- instrumentation ----
 
-/// Clean call at function entries while a flush is pending.
-fn flushCallout(tag: u64) callconv(.c) void {
-    // Only the thread that claims the flush does anything; see FlushState.
-    if (@cmpxchgStrong(u32, &flush_pending, @backingInt(FlushState.published), @backingInt(FlushState.claimed), .acq_rel, .acquire) != null) return;
-    const lo = flush_lo;
-    const hi = flush_hi;
-    @atomicStore(u32, &flush_pending, @backingInt(FlushState.idle), .release);
-    // DynamoRIO flushes whole memory regions (typically all of a module's
-    // code), which frees the fragment we're called from, so never return
-    // into it: restart the block. None of it has run yet and the check is
-    // only placed where no app state is spilled (see eventAppInstruction),
-    // so the app state is exactly the current machine state with pc = block start.
-    _ = c.dr_flush_region(@ptrFromInt(lo), hi - lo);
-    const dc = c.dr_get_current_drcontext();
-    var mc: c.dr_mcontext_t = std.mem.zeroes(c.dr_mcontext_t);
-    mc.size = @sizeOf(c.dr_mcontext_t);
-    mc.flags = c.DR_MC_ALL;
-    if (c.dr_get_mcontext(dc, &mc) == 0) fail("dr_get_mcontext failed while flushing", .{});
-    mc.unnamed_9.pc = @ptrFromInt(tag);
-    _ = c.dr_redirect_execution(&mc);
-    fail("dr_redirect_execution returned", .{});
-}
-
 fn eventAppInstruction(
     drcontext: ?*anyopaque,
     tag: ?*anyopaque,
@@ -765,61 +983,32 @@ fn eventAppInstruction(
         if (translating != 0 and decisions.get(key) != null) {
             decision = decisions.get(key).?;
         } else {
-            // modules load synchronously here so `entry` never changes for a block
-            if (loadModule(start)) |m| {
-                const sym = m.findFunc(start);
-                decision.entry = sym != &m.unknown and sym.start == start;
-            }
             if (focus) |f| decision.counted = start >= f.sym.start and start < f.sym.end;
             if (decision.counted) decision.func_start = focus.?.sym.start;
             decisions.put(gpa, key, decision) catch {};
         }
         if (decision.counted) counter = bbCounter(drcontext, bb, start, decision.func_start);
     }
-    const is_entry = decision.entry;
-    if (!is_entry and counter == null) return c.DR_EMIT_DEFAULT;
+    const slot = counter orelse return c.DR_EMIT_DEFAULT;
 
     // Instrumented blocks keep their translation tables (DR_EMIT_STORE_TRANSLATIONS
     // below and in eventTrace), so relocating a thread, e.g. while flushing,
-    // doesn't need to rebuild and re-walk them (which trips over drx's spills
+    // doesn't need to rebuild and re-walk them (which trips over drreg's spills
     // inside traces). Our inserted code has no translation, which makes
     // DynamoRIO treat it as not-a-safe-spot and wait for the thread to leave it.
 
-    // At function entries: `cmp [flush_pending], 0; je skip; <clean call>; skip:`.
-    // Only where the flags are dead, so the check spills nothing (the clean
-    // call restarts the block, see flushCallout); other entries will catch it.
-    // Inserted first, i.e. before any counter update in the block.
-    var flags_dead: u8 = 0;
-    if (is_entry and c.drreg_are_aflags_dead(drcontext, inst, &flags_dead) == c.DRREG_SUCCESS and flags_dead != 0 and
-        c.drreg_reserve_aflags(drcontext, bb, inst) == c.DRREG_SUCCESS)
-    {
-        const skip = c.instr_create_0dst_0src(drcontext, c.OP_LABEL);
-        c.instrlist_meta_preinsert(bb, inst, c.instr_create_0dst_2src(
-            drcontext,
-            c.OP_cmp,
-            c.opnd_create_abs_addr(&flush_pending, c.OPSZ_4),
-            c.opnd_create_immed_int(0, c.OPSZ_4),
-        ));
-        c.instrlist_meta_preinsert(bb, inst, c.instr_create_0dst_1src(drcontext, c.OP_je, c.opnd_create_instr(skip)));
-        c.dr_insert_clean_call(drcontext, bb, inst, @ptrCast(@constCast(&flushCallout)), 0, 1, c.opnd_create_immed_int(@bitCast(start), c.OPSZ_8));
-        c.instrlist_meta_preinsert(bb, inst, skip);
-        _ = c.drreg_unreserve_aflags(drcontext, bb, inst);
-    }
-
     // `add qword [<this thread's counters> + 8*slot], 1`
-    if (counter) |slot| {
-        var reg: c.reg_id_t = 0;
-        if (c.drreg_reserve_aflags(drcontext, bb, inst) != c.DRREG_SUCCESS or
-            c.drreg_reserve_register(drcontext, bb, inst, null, &reg) != c.DRREG_SUCCESS)
-        {
-            fail("couldn't reserve registers to instrument block at 0x{x}", .{start});
-        }
-        c.dr_insert_read_raw_tls(drcontext, bb, inst, tls_seg, tls_offs, reg);
-        const mem = c.opnd_create_base_disp(reg, c.DR_REG_NULL, 0, @intCast(@as(u64, slot) * 8), c.OPSZ_8);
-        c.instrlist_meta_preinsert(bb, inst, c.instr_create_1dst_2src(drcontext, c.OP_add, mem, c.opnd_create_immed_int(1, c.OPSZ_1), mem));
-        _ = c.drreg_unreserve_register(drcontext, bb, inst, reg);
-        _ = c.drreg_unreserve_aflags(drcontext, bb, inst);
+    var reg: c.reg_id_t = 0;
+    if (c.drreg_reserve_aflags(drcontext, bb, inst) != c.DRREG_SUCCESS or
+        c.drreg_reserve_register(drcontext, bb, inst, null, &reg) != c.DRREG_SUCCESS)
+    {
+        fail("couldn't reserve registers to instrument block at 0x{x}", .{start});
     }
+    c.dr_insert_read_raw_tls(drcontext, bb, inst, tls_seg, tls_offs, reg);
+    const mem = c.opnd_create_base_disp(reg, c.DR_REG_NULL, 0, @intCast(@as(u64, slot) * 8), c.OPSZ_8);
+    c.instrlist_meta_preinsert(bb, inst, c.instr_create_1dst_2src(drcontext, c.OP_add, mem, c.opnd_create_immed_int(1, c.OPSZ_1), mem));
+    _ = c.drreg_unreserve_register(drcontext, bb, inst, reg);
+    _ = c.drreg_unreserve_aflags(drcontext, bb, inst);
     return c.DR_EMIT_STORE_TRANSLATIONS;
 }
 
@@ -913,10 +1102,17 @@ fn freeAll() void {
         gpa.free(m.file_published);
         gpa.free(m.path);
         gpa.free(m.unknown.name);
+        m.inl.deinit(gpa);
         gpa.destroy(m);
     }
     modules.deinit(gpa);
     published_funcs.deinit(gpa);
+    var isyms = inline_syms.valueIterator();
+    while (isyms.next()) |s| {
+        gpa.free(s.*.name);
+        gpa.destroy(s.*);
+    }
+    inline_syms.deinit(gpa);
     var keys = file_index.keyIterator();
     while (keys.next()) |k| gpa.free(k.*);
     file_index.deinit(gpa);
@@ -930,7 +1126,7 @@ fn freeAll() void {
     for (thread_counters.items) |arr| _ = c.dr_raw_mem_free(arr, counters_size);
     thread_counters.deinit(gpa);
     _ = c.dr_raw_mem_free(retired_counters, counters_size);
-    _ = c.dr_raw_tls_cfree(tls_offs, 1);
+    _ = c.dr_raw_tls_cfree(tls_offs, 2);
     c.dr_mutex_destroy(lock.m);
 }
 
@@ -962,7 +1158,7 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     drreg_ops.num_spill_slots = 2;
     if (c.drmgr_init() == 0) fail("drmgr_init failed", .{});
     if (c.drreg_init(&drreg_ops) != c.DRREG_SUCCESS) fail("drreg_init failed", .{});
-    if (c.dr_raw_tls_calloc(&tls_seg, &tls_offs, 1, 0) == 0) fail("couldn't allocate a TLS slot", .{});
+    if (c.dr_raw_tls_calloc(&tls_seg, &tls_offs, 2, 0) == 0) fail("couldn't allocate a TLS slot", .{});
     retired_counters = allocCounters();
     if (c.drx_init() == 0) fail("drx_init failed", .{});
     if (c.drsym_init(0) != c.DRSYM_SUCCESS) fail("drsym_init failed", .{});
