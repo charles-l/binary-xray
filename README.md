@@ -26,7 +26,8 @@ zig build -Ddynamorio=/path/to/DynamoRIO-Linux-11.3.0
 ```
 
 `-Ddynamorio` can also be supplied by setting `DYNAMORIO_HOME`. Without it, only the viewers are built
-(`zig build tui` builds just the terminal tools, `bx` and `bxtop`). Run the unit tests with `zig build test`.
+(`zig build tui` builds just the terminal tools, `bx` and `bxtop`). Run the unit tests with `zig build test`;
+`tools/screenshots/shoot.sh` regenerates the screenshots in `docs/` from live bxtop screens.
 
 DynamoRIO only supports glibc, so the client (`libbx.so`) is always built for glibc;
 the target program must be a glibc program too.
