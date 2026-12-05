@@ -54,7 +54,7 @@ where lines are a rough guide). `v` turns on dataflow profiling for it (below).
 `b`/`esc` goes back (and stops
 counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
 
-`bxtop --dump [--focus NAME [--disasm] [--dataflow]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
+`bxtop --dump [--focus NAME [--disasm] [--dataflow] [--ab LIB.so:FN]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
 prints the same tables once,
 for scripts.
 
@@ -100,3 +100,18 @@ drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
   Records go through a per-thread ring the client reads a sample of, so it costs more
   than counting (about 1.4x on a memory-bound loop) but stays usable on a live program.
   `examples/dataflow.c` has a sequential, a strided and a random walk to try it on.
+* **Live A/B:** write a new version of a hot function in its own file, build it as a
+  shared library, and `--ab` swaps it in for the focused function in the running
+  program and back, timing each (calls per second, with only the function's entry
+  counted while the original runs):
+
+  ```
+  cc -O2 -shared -fPIC examples/hotspots_fast.c -o hotspots_fast.so
+  ./zig-out/bin/bxtop --dump --focus heavy --ab ./hotspots_fast.so:heavy_fast --wait 2
+  ```
+
+  The replacement is loaded by DynamoRIO's private loader and runs natively (drwrap's
+  native replacement) through a small shim that counts calls, so it gets no line counts
+  of its own. It must take the same arguments, in registers only (at most 6 integer and
+  8 floating-point ones), and can't replace code that was inlined. It's on you that it
+  computes the same thing; nothing compares the results.

@@ -7,3 +7,4 @@
 #include "drsyms.h"
 #include "drutil.h"
 #include "drvector.h"
+#include "drwrap.h"

@@ -50,10 +50,11 @@ pub fn build(b: *std.Build) void {
         });
         lib_mod.addIncludePath(.{ .cwd_relative = dr_include });
         lib_mod.addCSourceFile(.{ .file = b.path("src/c/dr_version.c"), .flags = &.{ "-DLINUX=1", "-DX86_64=1" } });
+        lib_mod.addAssemblyFile(b.path("src/c/shim.S"));
         lib_mod.addLibraryPath(.{ .cwd_relative = dr_ext_lib });
         lib_mod.addRPath(.{ .cwd_relative = dr_ext_lib });
         lib_mod.linkSystemLibrary("drmgr", .{ .use_pkg_config = .no });
-        for ([_][]const u8{ "drsyms", "drx", "drreg", "drutil" }) |name| lib_mod.linkSystemLibrary(name, .{ .use_pkg_config = .no });
+        for ([_][]const u8{ "drsyms", "drx", "drreg", "drutil", "drwrap" }) |name| lib_mod.linkSystemLibrary(name, .{ .use_pkg_config = .no });
         // drvector (static only)
         lib_mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dr_ext_lib, "libdrcontainers.a" }) });
 

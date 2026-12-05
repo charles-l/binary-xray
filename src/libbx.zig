@@ -1007,7 +1007,9 @@ var thread_counters: std.ArrayList([*]u64) = .empty;
 /// sums from threads that have exited (under `lock`)
 var retired_counters: [*]u64 = undefined;
 /// next free counter slot (under `lock`)
-var n_counters: u32 = 0;
+/// counter slot 0 counts calls into a replacement (see bxReplacementEnter)
+const replacement_slot = 0;
+var n_counters: u32 = 1;
 
 /// Pages come zeroed from the OS and only touched slots get backed.
 fn allocCounters() [*]u64 {
@@ -1361,6 +1363,14 @@ fn pollFocusRequests() void {
         Session.store(&session.dataflow_current, @intFromBool(dataflow));
         log("bx: dataflow profiling {s}\n", .{if (dataflow) "on" else "off"});
     }
+    const want_calls_only = Session.load(&session.calls_only) != 0;
+    if (want_calls_only != calls_only) {
+        calls_only = want_calls_only;
+        if (focus) |f| wantFlush(f.sym.start, f.sym.end);
+        publishFlush();
+    }
+    pollReplacement();
+    Session.store(&session.replace_calls, counterTotal(replacement_slot));
     syncFocus();
 }
 
@@ -1393,7 +1403,8 @@ fn eventAnalysis(drcontext: ?*anyopaque, tag: ?*anyopaque, bb: ?*c.instrlist_t, 
         if (translating != 0 and decisions.get(key) != null) {
             decision = decisions.get(key).?;
         } else {
-            if (focus) |f| decision.counted = start >= f.sym.start and start < f.sym.end;
+            // (calls_only: just the entry, which counts calls)
+            if (focus) |f| decision.counted = start >= f.sym.start and start < f.sym.end and (!calls_only or start == f.sym.start);
             if (decision.counted) {
                 decision.func_start = focus.?.sym.start;
                 const last = c.instrlist_last_app(bb);
@@ -1604,6 +1615,8 @@ const DataRing = struct {
 };
 /// rings of live threads (under `lock`)
 var data_rings: std.ArrayList(*DataRing) = .empty;
+/// whether only the focused function's entry is counted (see Session.calls_only; under `lock`)
+var calls_only: bool = false;
 /// whether focused code records data (under `lock`)
 var dataflow: bool = false;
 
@@ -1871,6 +1884,109 @@ fn insertRecord(dc: ?*anyopaque, bb: ?*c.instrlist_t, where: ?*c.instr_t, site: 
 }
 
 // ---------------------------------------------------------------------------
+// replacement: live A/B of a new version of the focused function
+//
+// A viewer names a shared library and a function in it; with the
+// replacement on, calls of the focused function go to that instead
+// (drwrap_replace_native: the library is loaded by DynamoRIO's private
+// loader and runs natively, as client code), so the viewer can compare
+// calls per second either way while the program keeps running.
+//
+// drwrap requires a native replacement to call drwrap_replace_native_fini()
+// before it returns, so calls go through bx_replacement_shim (src/c/shim.S), which also counts
+// them. The shim forwards register arguments only: the replacement must not
+// take arguments on the stack (more than 6 integer or 8 float ones).
+
+var aux_lib: ?*anyopaque = null; // client thread only
+/// the replacement function, once loaded
+var replacement_fn: usize = 0;
+/// the function replaced (absolute start), or 0
+var replaced_start: u64 = 0;
+var last_replace_seq: u32 = 0;
+
+/// Called by bx_replacement_shim before the replacement: counts the call and
+/// returns the function to call.
+export fn bxReplacementEnter() callconv(.c) usize {
+    // this thread's counter array (see eventThreadInit), no atomics: hot functions get swapped
+    const base: [*]u8 = @ptrCast(c.dr_get_dr_segment_base(tls_seg) orelse return @atomicLoad(usize, &replacement_fn, .acquire));
+    const arr: [*]u64 = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(base + tls_offs))).*);
+    arr[replacement_slot] += 1;
+    return @atomicLoad(usize, &replacement_fn, .acquire);
+}
+
+/// Called by bx_replacement_shim after the replacement.
+export fn bxReplacementExit() callconv(.c) void {
+    _ = c.drwrap_replace_native_fini(c.dr_get_current_drcontext());
+}
+
+/// Entered instead of the replaced function (src/c/shim.S)
+extern fn bx_replacement_shim() callconv(.c) void;
+
+fn replaceError(comptime fmt: []const u8, args: anytype) void {
+    var buf: [shm.name_len]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch &buf;
+    shm.setCstr(&session.replace_error, msg);
+    Session.store(&session.replace_loaded, 0);
+    log("bx: replacement: {s}\n", .{msg});
+}
+
+/// Client thread, caller holds `lock`: handle replacement requests.
+fn pollReplacement() void {
+    const seq = Session.load(&session.replace_seq);
+    if (seq != last_replace_seq) {
+        last_replace_seq = seq;
+        setReplacement(false);
+        @atomicStore(usize, &replacement_fn, 0, .release);
+        if (aux_lib) |lib| _ = c.dr_unload_aux_library(lib);
+        aux_lib = null;
+        const path = shm.cstr(&session.replace_lib);
+        const name = shm.cstr(&session.replace_symbol);
+        var path_z: [shm.path_len + 1]u8 = undefined;
+        var name_z: [shm.name_len + 1]u8 = undefined;
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+        @memcpy(name_z[0..name.len], name);
+        name_z[name.len] = 0;
+        if (c.dr_load_aux_library(&path_z, null, null)) |lib| {
+            aux_lib = lib;
+            if (c.dr_lookup_aux_library_routine(lib, &name_z)) |f| {
+                @atomicStore(usize, &replacement_fn, @intFromPtr(f), .release);
+                Session.store(&session.replace_loaded, 1);
+                session.replace_error[0] = 0;
+                log("bx: replacement {s} from {s} loaded\n", .{ name, path });
+            } else replaceError("no function '{s}' in {s}", .{ name, path });
+        } else replaceError("couldn't load {s}", .{path});
+        Session.store(&session.replace_ack, seq);
+    }
+    setReplacement(Session.load(&session.replace_on) != 0);
+}
+
+/// Route the focused function's calls to the replacement, or back.
+/// Client thread, caller holds `lock`.
+fn setReplacement(on: bool) void {
+    const want: u64 = if (on and @atomicLoad(usize, &replacement_fn, .acquire) != 0) blk: {
+        const f = focus orelse break :blk 0;
+        if (f.sym.real != null) break :blk 0; // inlined code has no entry to replace
+        break :blk f.sym.start;
+    } else 0;
+    if (want == replaced_start) return;
+    if (replaced_start != 0) {
+        _ = c.drwrap_replace_native(@ptrFromInt(replaced_start), null, 1, 0, null, 1);
+        wantFlush(replaced_start, replaced_start + 1);
+    }
+    replaced_start = 0;
+    Session.store(&session.replace_active, 0);
+    if (want != 0) {
+        if (c.drwrap_replace_native(@ptrFromInt(want), @ptrCast(@constCast(&bx_replacement_shim)), 1, 0, null, 1) != 0) {
+            replaced_start = want;
+            wantFlush(want, want + 1);
+            Session.store(&session.replace_active, focus.?.func + 1);
+        } else replaceError("drwrap couldn't replace it", .{});
+    }
+    publishFlush();
+}
+
+// ---------------------------------------------------------------------------
 // client thread
 
 var exiting: u32 = 0;
@@ -1935,6 +2051,7 @@ fn eventExit() callconv(.c) void {
 
     _ = c.drsym_exit();
     c.drutil_exit();
+    c.drwrap_exit();
     c.drx_exit();
     _ = c.drreg_exit();
     c.drmgr_exit();
@@ -2035,6 +2152,7 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     if (c.drx_init() == 0) fail("drx_init failed", .{});
     if (c.drsym_init(0) != c.DRSYM_SUCCESS) fail("drsym_init failed", .{});
     if (c.drutil_init() == 0) fail("drutil_init failed", .{});
+    if (c.drwrap_init() == 0) fail("drwrap_init failed", .{});
     c.dr_track_where_am_i();
     c.disassemble_set_syntax(c.DR_DISASM_INTEL);
     lock.init();

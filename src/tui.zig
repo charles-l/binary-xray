@@ -13,7 +13,8 @@ const Session = shm.Session;
 const Allocator = std.mem.Allocator;
 
 const usage =
-    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm] [--dataflow]] [--callers|--callees FUNCTION]
+    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm] [--dataflow] [--ab LIB.so:FN]]
+    \\                            [--callers|--callees FUNCTION]
     \\                            [--wait SECONDS] [-n ROWS]]
     \\
     \\Attaches to the newest running `drrun -c libbx.so` session (or PID's).
@@ -25,6 +26,8 @@ const usage =
     \\  -n ROWS         (with --dump) how many functions to list (default 20)
     \\  --disasm        (with --focus) also print its annotated disassembly
     \\  --dataflow      (with --focus) also profile the values and addresses it works on
+    \\  --ab LIB.so:FN  (with --focus) time it against FN from LIB.so, swapped in live:
+    \\                  calls/s for --wait seconds each way (FN takes the same arguments)
     \\  --callers NAME  (with --dump) also print who calls NAME (sampled call paths)
     \\  --callees NAME  (with --dump) also print what NAME calls
     \\
@@ -42,6 +45,8 @@ const Args = struct {
     rows: usize = 20,
     disasm: bool = false,
     dataflow: bool = false,
+    /// LIB:SYMBOL to A/B against the focused function
+    ab: ?[]const u8 = null,
     tree: ?struct { name: []const u8, dir: view.Direction } = null,
 };
 
@@ -64,6 +69,8 @@ fn parseArgs(init: std.process.Init) Args {
         } else if (std.mem.eql(u8, arg, "--callers") or std.mem.eql(u8, arg, "--callees")) {
             const name = it.next() orelse die("{s} needs a function name", .{arg});
             a.tree = .{ .name = name, .dir = if (std.mem.eql(u8, arg, "--callers")) .callers else .callees };
+        } else if (std.mem.eql(u8, arg, "--ab")) {
+            a.ab = it.next() orelse die("--ab needs LIB.so:FUNCTION", .{});
         } else if (std.mem.eql(u8, arg, "--dataflow")) {
             a.dataflow = true;
         } else if (std.mem.eql(u8, arg, "--disasm")) {
@@ -541,6 +548,7 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         if (a.dataflow) try dumpSites(gpa, s, fi, &out);
         try dumpCalls(gpa, s, &m, fi, &out);
         if (a.disasm) try dumpDisasm(gpa, io, s, &m, fi, &out);
+        if (a.ab) |spec| try dumpAB(gpa, io, s, fi, spec, a.wait_s, &out);
         if (a.dataflow) s.requestDataflow(false);
         s.requestFocus(null);
     }
@@ -625,6 +633,104 @@ fn dumpSites(gpa: Allocator, s: *const Session, fi: u32, out: *std.ArrayList(u8)
             w.buffered(),
         });
     }
+}
+
+/// Calls of the (out-of-line) function `fi` so far: runs of its entry.
+fn entryCalls(gpa: Allocator, s: *const Session, fi: u32) !u64 {
+    var exec: std.ArrayList(u64) = .empty;
+    defer exec.deinit(gpa);
+    try view.insnExecCounts(gpa, s, fi, &exec);
+    return if (exec.items.len > 0) exec.items[0] else 0;
+}
+
+fn sleepS(io: std.Io, seconds: f64) !void {
+    try io.sleep(.fromNanoseconds(@intFromFloat(seconds * 1e9)), .awake);
+}
+
+/// Wait up to 2s for `cond`.
+fn waitFor(io: std.Io, s: *const Session, comptime cond: fn (*const Session) bool) !bool {
+    var waited: u32 = 0;
+    while (!cond(s)) : (waited += 10) {
+        if (waited >= 2000) return false;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return true;
+}
+
+/// Time the focused function `fi` against a replacement swapped in live.
+fn dumpAB(gpa: Allocator, io: std.Io, s: *Session, fi: u32, spec: []const u8, wait_s: f64, out: *std.ArrayList(u8)) !void {
+    const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse die("--ab needs LIB.so:FUNCTION, got '{s}'", .{spec});
+    var lib = spec[0..colon];
+    const sym = spec[colon + 1 ..];
+    // the client resolves paths from the target's directory: make it absolute
+    var abs: [4096]u8 = undefined;
+    var lib_z: [4096]u8 = undefined;
+    if (lib.len >= lib_z.len) die("path too long", .{});
+    @memcpy(lib_z[0..lib.len], lib);
+    lib_z[lib.len] = 0;
+    if (c.realpath(@ptrCast(&lib_z), @ptrCast(&abs)) == null) die("no such file: {s}", .{lib});
+    lib = std.mem.sliceTo(&abs, 0);
+    if (s.funcs[fi].inlined_into != shm.none) die("{s} is inlined here: there's no function entry to swap", .{s.funcName(fi)});
+
+    const seq = s.requestReplacement(lib, sym);
+    var waited: u32 = 0;
+    while (Session.load(&s.replace_ack) != seq) : (waited += 10) {
+        if (waited >= 3000) die("the client didn't answer the replacement request", .{});
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    if (Session.load(&s.replace_loaded) == 0) {
+        try out.print(gpa, "\nA/B: {s}\n", .{shm.cstr(&s.replace_error)});
+        return;
+    }
+
+    // A: the original, counted at its entry only (counting every block would
+    // slow it down)
+    Session.store(&s.calls_only, 1);
+    defer Session.store(&s.calls_only, 0);
+    try sleepS(io, 0.3); // let the client rebuild it
+    const a0 = try entryCalls(gpa, s, fi);
+    const t0 = now();
+    try sleepS(io, wait_s);
+    const a_rate = @as(f64, @floatFromInt(try entryCalls(gpa, s, fi) - a0)) / (now() - t0);
+
+    // B: the replacement, counted by the client's shim
+    Session.store(&s.replace_on, 1);
+    if (!try waitFor(io, s, struct {
+        fn f(ss: *const Session) bool {
+            return Session.load(&ss.replace_active) != 0;
+        }
+    }.f)) {
+        try out.print(gpa, "\nA/B: the replacement didn't take effect ({s})\n", .{shm.cstr(&s.replace_error)});
+        Session.store(&s.replace_on, 0);
+        return;
+    }
+    try sleepS(io, 0.2); // let threads leave the old code
+    const b0 = Session.load(&s.replace_calls);
+    const t1 = now();
+    try sleepS(io, wait_s);
+    const b_rate = @as(f64, @floatFromInt(Session.load(&s.replace_calls) - b0)) / (now() - t1);
+    Session.store(&s.replace_on, 0);
+    _ = try waitFor(io, s, struct {
+        fn f(ss: *const Session) bool {
+            return Session.load(&ss.replace_active) == 0;
+        }
+    }.f);
+
+    var b1: [16]u8 = undefined;
+    var b2: [16]u8 = undefined;
+    var short: [256]u8 = undefined;
+    try out.print(gpa,
+        \\
+        \\A/B of {s}, {d:.1}s each, swapped live:
+        \\  A  original     {s:<32} {s:>9} calls/s
+        \\  B  replacement  {s:<32} {s:>9} calls/s   {d:.2}x
+        \\
+    , .{
+        s.funcName(fi),                         wait_s,
+        s.funcName(fi),                         fmtCount(&b1, a_rate),
+        shortSpec(&short, spec),                fmtCount(&b2, b_rate),
+        if (a_rate > 0) b_rate / a_rate else 0,
+    });
 }
 
 fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi: u32, out: *std.ArrayList(u8)) !void {
@@ -753,6 +859,8 @@ const Ui = struct {
     /// in the line view: show the annotated disassembly instead
     disasm: bool = false,
     dataflow: bool = false,
+    /// LIB:SYMBOL to A/B against the focused function
+    ab: ?[]const u8 = null,
     tree: ?struct { name: []const u8, dir: view.Direction } = null,
     srcs: Sources = .{},
     dis_rows: std.ArrayList(DisRow) = .empty,
@@ -1160,4 +1268,10 @@ pub fn main(init: std.process.Init) !void {
     const s = view.attach(a.pid) catch |err| die("{s}", .{view.attachErrorMessage(err)});
     defer shm.unmap(s);
     if (a.dump) try dump(gpa, init.io, s, a) else try interactive(gpa, init.io, s);
+}
+
+/// "dir/lib.so:fn" → "lib.so:fn"
+fn shortSpec(buf: []u8, spec: []const u8) []const u8 {
+    const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return spec;
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ std.fs.path.basename(spec[0..colon]), spec[colon..] }) catch spec;
 }

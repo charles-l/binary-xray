@@ -12,12 +12,14 @@
 //!  * client thread, when a function is first focused: insns
 //!  * client thread, summing per-thread counters: bb_counts, branch_taken
 //!  * client thread, from the data records of focused code: sites
-//!  * viewers: focus_request, focus_name/focus_name_seq, dataflow_request
+//!  * viewers: focus_request, focus_name/focus_name_seq, dataflow_request, replace_*
+//!    (the client writes replace_ack, replace_loaded, replace_error, replace_active,
+//!    replace_calls)
 const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 8;
+pub const version: u32 = 9;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -222,6 +224,26 @@ pub const Session = extern struct {
     /// client → viewer: whether that's in effect
     dataflow_current: u32,
 
+    /// Live A/B of a replacement for the focused function (see libbx).
+    /// viewer → client: load `replace_lib` and look up `replace_symbol` in it
+    /// (bump `replace_seq` after writing them)
+    replace_seq: u32,
+    replace_lib: [path_len]u8,
+    replace_symbol: [name_len]u8,
+    /// viewer → client: 1 to count only the focused function's calls (its entry),
+    /// so timing it isn't skewed by counting every block
+    calls_only: u32,
+    /// viewer → client: 1 to call the replacement instead of the focused function
+    replace_on: u32,
+    /// client → viewer: last load handled, whether it worked (else why not)
+    replace_ack: u32,
+    replace_loaded: u32,
+    replace_error: [name_len]u8,
+    /// client → viewer: the function currently replaced, + 1 (0 = none)
+    replace_active: u32,
+    /// calls into the replacement so far
+    replace_calls: u64,
+
     n_modules: u32,
     n_files: u32,
     n_funcs: u32,
@@ -369,6 +391,16 @@ pub const Session = extern struct {
 
     pub fn requestFocus(s: *Session, func: ?u32) void {
         store(&s.focus_request, if (func) |f| f + 1 else 0);
+    }
+
+    /// Ask the client to load `symbol` from the shared library `lib` as a
+    /// replacement for the focused function. Returns the request number.
+    pub fn requestReplacement(s: *Session, lib: []const u8, symbol: []const u8) u32 {
+        setCstr(&s.replace_lib, lib);
+        setCstr(&s.replace_symbol, symbol);
+        const seq = load(&s.replace_seq) + 1;
+        store(&s.replace_seq, seq);
+        return seq;
     }
 
     pub fn requestDataflow(s: *Session, on: bool) void {
