@@ -254,6 +254,53 @@ fn appendClipped(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, widt
     return col;
 }
 
+/// Columns `text` takes (as appendClipped counts them, tabs as one).
+fn textCols(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |ch| {
+        if (ch & 0xc0 != 0x80 and ch >= 0x20 and ch != 0x7f) n += 1;
+    }
+    return n;
+}
+
+/// Appends a note (items separated by two spaces) to the row being drawn, which
+/// has `used` of `w` columns filled: after it if it fits, else on rows of its
+/// own under it, indented to `indent`, at most `max_rows` of them (wrapping
+/// between items; "…" if some didn't fit). Leaves the last row unterminated.
+/// Returns the number of rows added.
+fn appendNote(out: *std.ArrayList(u8), gpa: Allocator, note: []const u8, used: usize, w: usize, indent: usize, max_rows: usize) !usize {
+    if (note.len == 0) return 0;
+    if (used + 3 + textCols(note) <= w or max_rows == 0) {
+        try out.appendSlice(gpa, "\x1b[0;33m");
+        const u = used + try appendClipped(out, gpa, "   ", w -| used);
+        _ = try appendClipped(out, gpa, note, w -| u);
+        return 0;
+    }
+    const ind = if (indent + 30 <= w) indent else @min(4, w);
+    var rows: usize = 0;
+    var col: usize = 0;
+    var it = std.mem.splitSequence(u8, note, "  ");
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " ");
+        if (item.len == 0) continue;
+        if (rows == 0 or col + 2 + textCols(item) > w) {
+            if (rows == max_rows) {
+                if (col + 2 <= w) try out.appendSlice(gpa, " …");
+                break;
+            }
+            try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n\x1b[0;33m");
+            try out.appendNTimes(gpa, ' ', ind);
+            col = ind;
+            rows += 1;
+        } else {
+            try out.appendSlice(gpa, "  ");
+            col += 2;
+        }
+        col += try appendClipped(out, gpa, item, w -| col);
+    }
+    return rows;
+}
+
 fn bar(out: *std.ArrayList(u8), gpa: Allocator, frac: f64, width: usize) !void {
     const eighths = [_][]const u8{ " ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█" };
     const total: usize = @intFromFloat(@round(std.math.clamp(frac, 0, 1) * @as(f64, @floatFromInt(width * 8))));
@@ -1104,8 +1151,10 @@ const Ui = struct {
         var max_rate: f64 = 0;
         for (m.insn_rates.rate.items) |r| max_rate = @max(max_rate, r);
         const start = s.funcs[owner].start;
-        const end = @min(ui.dis_rows.items.len, ui.line_top + list_rows);
-        for (ui.dis_rows.items[ui.line_top..end]) |row| {
+        var drawn: usize = 0;
+        for (ui.dis_rows.items[ui.line_top..]) |row| {
+            if (drawn >= list_rows) break;
+            drawn += 1;
             switch (row) {
                 .source => |sl| {
                     var buf: [256]u8 = undefined;
@@ -1129,14 +1178,10 @@ const Ui = struct {
                         try out.appendSlice(gpa, "\x1b[39m  ");
                         used += 14;
                     }
+                    const text_col = used;
                     used += try appendClipped(out, gpa, shm.cstr(&insns[k].text), w -| used);
                     var nb: [512]u8 = undefined;
-                    const note = insnNote(&nb, m, k);
-                    if (note.len > 0) {
-                        try out.appendSlice(gpa, "\x1b[0;33m");
-                        used += try appendClipped(out, gpa, "   ", w -| used);
-                        _ = try appendClipped(out, gpa, note, w -| used);
-                    }
+                    drawn += try appendNote(out, gpa, insnNote(&nb, m, k), used, w, text_col + 2, @min(3, list_rows - drawn));
                 },
             }
             try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
@@ -1161,13 +1206,24 @@ const Ui = struct {
 
         var help: [1024]u8 = undefined;
         var args_buf: [512]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   d: disassembly   v: dataflow {s}   b/esc: back   {s}", .{
-            s.funcName(fi),                                              s.filePath(f.file),                                f.first_line, f.last_line, view.instrumentedBlocks(s, fi),
-            if (Session.load(&s.dataflow_current) != 0) "on" else "off", argsSummary(&args_buf, s, view.blockOwner(s, fi)),
+        const dataflow_on = Session.load(&s.dataflow_current) != 0;
+        const dataflow_state = if (dataflow_on) "on" else if (Session.load(&s.dataflow_request) != 0) "starting..." else "off";
+        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   v: dataflow {s}   d: disassembly   b/esc: back", .{
+            s.funcName(fi), s.filePath(f.file), f.first_line, f.last_line, view.instrumentedBlocks(s, fi), dataflow_state,
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
         _ = try appendClipped(out, gpa, hl, w);
         try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+        // the arguments it's called with get a row of their own
+        var header_rows: usize = 3;
+        if (dataflow_on) {
+            const args = argsSummary(&args_buf, s, view.blockOwner(s, fi));
+            try out.appendSlice(gpa, "\x1b[33m");
+            _ = try appendClipped(out, gpa, " ", w);
+            _ = try appendClipped(out, gpa, if (args.len > 0) args else "args: none recorded yet", w -| 1);
+            try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+            header_rows += 1;
+        }
 
         try out.appendSlice(gpa, "\x1b[1m");
         var hdr: [128]u8 = undefined;
@@ -1177,7 +1233,7 @@ const Ui = struct {
         // a little context around the function
         const first = f.first_line -| 2;
         const last = f.last_line + 2;
-        const list_rows = rows -| 3;
+        const list_rows = rows -| header_rows;
         const span = last - first + 1;
         ui.line_top = @min(ui.line_top, span -| list_rows);
 
@@ -1212,15 +1268,12 @@ const Ui = struct {
                 try out.appendSlice(gpa, "\x1b[39m  ");
                 used += 14;
             }
+            const text_col = used;
             if (ui.src) |sr| used += try appendClipped(out, gpa, sr.line(line_no), w -| used);
             if (in_func and execs > 0) {
                 var nb: [512]u8 = undefined;
                 const note = lineNote(&nb, m, s.funcInsns(view.blockOwner(s, fi)), f.file, line_no);
-                if (note.len > 0) {
-                    try out.appendSlice(gpa, "\x1b[0;33m");
-                    used += try appendClipped(out, gpa, "   ", w -| used);
-                    _ = try appendClipped(out, gpa, note, w -| used);
-                }
+                drawn += try appendNote(out, gpa, note, used, w, text_col + 4, @min(3, list_rows - drawn - 1));
             }
             try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
         }
