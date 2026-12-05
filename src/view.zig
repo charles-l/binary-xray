@@ -90,6 +90,40 @@ pub fn lineExecCounts(gpa: std.mem.Allocator, s: *const Session, func: u32, out:
     for (per_site.keys(), per_site.values()) |k, count| out.items[k[0] - f.first_line] += count;
 }
 
+/// Exact execution counts of the instructions of `func`'s disassembly
+/// (`s.funcInsns(blockOwner(s, func))`, same order): an instruction runs once
+/// per execution of each block containing it (blocks can overlap, e.g. when
+/// a jump lands in the middle of one).
+pub fn insnExecCounts(gpa: std.mem.Allocator, s: *const Session, func: u32, out: *std.ArrayList(u64)) !void {
+    const owner = blockOwner(s, func);
+    const insns = s.funcInsns(owner);
+    out.clearRetainingCapacity();
+    try out.appendNTimes(gpa, 0, insns.len);
+    if (insns.len == 0) return;
+
+    // +count at each block start, -count at its end; then one sweep
+    const Edge = struct { addr: u64, delta: i128 };
+    var edges: std.ArrayList(Edge) = .empty;
+    defer edges.deinit(gpa);
+    for (s.bbs[0..@min(Session.load(&s.n_bbs), shm.max_bbs)], 0..) |bb, i| {
+        if (bb.func != owner) continue;
+        const n = Session.load(&s.bb_counts[i]);
+        try edges.append(gpa, .{ .addr = bb.start, .delta = n });
+        try edges.append(gpa, .{ .addr = bb.end, .delta = -@as(i128, n) });
+    }
+    std.mem.sort(Edge, edges.items, {}, struct {
+        fn lt(_: void, a: Edge, b: Edge) bool {
+            return a.addr < b.addr;
+        }
+    }.lt);
+    var running: i128 = 0;
+    var e: usize = 0;
+    for (insns, 0..) |insn, k| {
+        while (e < edges.items.len and edges.items[e].addr <= insn.addr) : (e += 1) running += edges.items[e].delta;
+        out.items[k] = @intCast(@max(running, 0));
+    }
+}
+
 /// Number of blocks instrumented for `func`.
 pub fn instrumentedBlocks(s: *const Session, func: u32) usize {
     const owner = blockOwner(s, func);
@@ -188,7 +222,7 @@ test "line exec counts" {
     const gpa = std.testing.allocator;
     const s = try gpa.create(Session);
     defer gpa.destroy(s);
-    s.* = std.mem.zeroes(Session);
+    @memset(std.mem.asBytes(s), 0);
     s.n_funcs = 2;
     s.funcs[0].file = 0;
     s.funcs[0].first_line = 10;
@@ -219,7 +253,7 @@ test "line exec counts of inlined code add up across copies" {
     const gpa = std.testing.allocator;
     const s = try gpa.create(Session);
     defer gpa.destroy(s);
-    s.* = std.mem.zeroes(Session);
+    @memset(std.mem.asBytes(s), 0);
     s.n_funcs = 2;
     // 0: worker (out of line); 1: heavy, inlined into worker twice
     s.funcs[0] = .{ .start = 0, .end = 100, .samples = 0, .module = 0, .file = 0, .inlined_into = shm.none, .first_line = 40, .last_line = 50, .name = @splat(0) };
@@ -241,4 +275,28 @@ test "line exec counts of inlined code add up across copies" {
     try lineExecCounts(gpa, s, 1, &out);
     try std.testing.expectEqualSlices(u64, &.{ 10, 0 }, out.items);
     try std.testing.expectEqual(@as(usize, 3), instrumentedBlocks(s, 1));
+}
+
+test "instruction exec counts sum overlapping blocks" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    @memset(std.mem.asBytes(s), 0);
+    s.n_funcs = 1;
+    s.funcs[0].inlined_into = shm.none;
+    // insns at 10, 12, 14, 16
+    for ([_]u64{ 10, 12, 14, 16 }, 0..) |a, i| s.insns[i] = .{ .addr = a, .file = 0, .line = 0, .len = 2, .text = @splat(0) };
+    s.n_insns = 4;
+    s.funcs[0].insn_first = 0;
+    s.funcs[0].insn_count = 4;
+    s.n_bbs = 2;
+    s.bbs[0] = .{ .start = 10, .end = 18, .func = 0 }; // whole thing
+    s.bbs[1] = .{ .start = 14, .end = 18, .func = 0 }; // entered in the middle
+    s.bb_counts[0] = 3;
+    s.bb_counts[1] = 4;
+
+    var out: std.ArrayList(u64) = .empty;
+    defer out.deinit(gpa);
+    try insnExecCounts(gpa, s, 0, &out);
+    try std.testing.expectEqualSlices(u64, &.{ 3, 3, 7, 7 }, out.items);
 }

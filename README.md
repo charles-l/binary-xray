@@ -46,10 +46,12 @@ process publishes a session at `/dev/shm/bx.<pid>`.
 **bxtop** lists functions by their share of CPU samples, recent and total. Select one
 with `↑`/`↓` (or `j`/`k`) and press `enter` to zoom in: from then on every basic block
 of that function is counted exactly, and bxtop shows per-line executions per second,
-total executions and samples next to the source. `b`/`esc` goes back (and stops
+total executions and samples next to the source. `d` switches to its disassembly,
+annotated the same way per instruction and grouped under source lines (handy at `-O2`,
+where lines are a rough guide). `b`/`esc` goes back (and stops
 counting), `s` toggles sorting by recent or total samples, `q` quits.
 
-`bxtop --dump [--focus NAME] [--wait SECONDS] [-n ROWS]` prints the same tables once,
+`bxtop --dump [--focus NAME [--disasm]] [--wait SECONDS] [-n ROWS]` prints the same tables once,
 for scripts.
 
 **bxgui** shows the source file of the focused function with lines lit up by how often

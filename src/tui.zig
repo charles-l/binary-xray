@@ -12,7 +12,7 @@ const Session = shm.Session;
 const Allocator = std.mem.Allocator;
 
 const usage =
-    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION] [--wait SECONDS] [-n ROWS]]
+    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm]] [--wait SECONDS] [-n ROWS]]
     \\
     \\Attaches to the newest running `drrun -c libbx.so` session (or PID's).
     \\
@@ -21,9 +21,10 @@ const usage =
     \\  --focus NAME    (with --dump) count NAME's lines exactly before reporting
     \\  --wait SECONDS  (with --dump) how long to measure for (default 1)
     \\  -n ROWS         (with --dump) how many functions to list (default 20)
+    \\  --disasm        (with --focus) also print its annotated disassembly
     \\
     \\keys: up/down/j/k move, pgup/pgdn page, enter focus function (exact line counts),
-    \\      b/esc/left back to functions, s toggle sort (recent/total), q quit
+    \\      b/esc/left back to functions, d toggle disassembly, s toggle sort (recent/total), q quit
     \\
 ;
 
@@ -33,6 +34,7 @@ const Args = struct {
     focus: ?[]const u8 = null,
     wait_s: f64 = 1,
     rows: usize = 20,
+    disasm: bool = false,
 };
 
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
@@ -51,6 +53,8 @@ fn parseArgs(init: std.process.Init) Args {
         } else if (std.mem.eql(u8, arg, "-p")) {
             const v = it.next() orelse die("-p needs a pid", .{});
             a.pid = std.fmt.parseInt(u32, v, 10) catch die("bad pid: {s}", .{v});
+        } else if (std.mem.eql(u8, arg, "--disasm")) {
+            a.disasm = true;
         } else if (std.mem.eql(u8, arg, "--dump")) {
             a.dump = true;
         } else if (std.mem.eql(u8, arg, "--focus")) {
@@ -102,6 +106,8 @@ const Model = struct {
     exec: std.ArrayList(u64) = .empty,
     exec_rates: view.Rates = .{},
     line_samples: std.ArrayList(u64) = .empty,
+    insn_exec: std.ArrayList(u64) = .empty,
+    insn_rates: view.Rates = .{},
     lines_for: ?u32 = null,
 
     /// `alpha`: weight of this interval in the smoothed rates; null = ~1.5s smoothing
@@ -133,11 +139,14 @@ const Model = struct {
         if (m.s.currentFocus()) |f| {
             if (m.lines_for != f) {
                 m.exec_rates.reset();
+                m.insn_rates.reset();
                 m.lines_for = f;
             }
             try view.lineExecCounts(gpa, m.s, f, &m.exec);
             try view.lineSampleCounts(gpa, m.s, f, &m.line_samples);
             try m.exec_rates.update(gpa, m.exec.items, dt, alpha);
+            try view.insnExecCounts(gpa, m.s, f, &m.insn_exec);
+            try m.insn_rates.update(gpa, m.insn_exec.items, dt, alpha);
         } else {
             m.lines_for = null;
         }
@@ -204,6 +213,61 @@ fn fmtCount(buf: []u8, n: f64) []const u8 {
 }
 
 // ---------------------------------------------------------------------------
+// disassembly (shared by --dump and the interactive view)
+
+/// Source files by index, loaded on first use (null if unreadable).
+const Sources = struct {
+    map: std.AutoHashMapUnmanaged(u32, ?view.Source) = .empty,
+
+    fn line(srcs: *Sources, gpa: Allocator, io: std.Io, s: *const Session, file: u32, n: u32) []const u8 {
+        if (file == shm.none) return "";
+        const gop = srcs.map.getOrPut(gpa, file) catch return "";
+        if (!gop.found_existing) gop.value_ptr.* = view.Source.load(gpa, io, s.filePath(file)) catch null;
+        return if (gop.value_ptr.*) |src| src.line(n) else "";
+    }
+};
+
+/// Rows of the annotated disassembly: each run of instructions from one
+/// source line is preceded by that line.
+const DisRow = union(enum) {
+    source: struct { file: u32, line: u32 },
+    insn: usize, // index into the function's insns
+};
+
+fn disasmRows(gpa: Allocator, insns: []const shm.Insn, rows: *std.ArrayList(DisRow)) !void {
+    rows.clearRetainingCapacity();
+    var file: u32 = shm.none;
+    var line: u32 = 0;
+    for (insns, 0..) |insn, i| {
+        if (insn.line != 0 and (insn.file != file or insn.line != line)) {
+            file = insn.file;
+            line = insn.line;
+            try rows.append(gpa, .{ .source = .{ .file = file, .line = line } });
+        }
+        try rows.append(gpa, .{ .insn = i });
+    }
+}
+
+fn sourceRowText(buf: []u8, s: *const Session, srcs: *Sources, gpa: Allocator, io: std.Io, file: u32, line: u32) []const u8 {
+    const text = std.mem.trim(u8, srcs.line(gpa, io, s, file, line), " \t");
+    return std.fmt.bufPrint(buf, "{s}:{d}  {s}", .{ std.fs.path.basename(s.filePath(file)), line, text }) catch buf;
+}
+
+/// OFFSET EXEC/s EXECS SAMPLES columns of an instruction row.
+fn insnCols(buf: []u8, func_start: u64, insn: *const shm.Insn, rate: f64, execs: u64, samples: u64) []const u8 {
+    var off: [24]u8 = undefined;
+    const o = std.fmt.bufPrint(&off, "+{x:0>4}", .{insn.addr -% func_start}) catch "";
+    if (execs == 0 and samples == 0)
+        return std.fmt.bufPrint(buf, "{s:>7} {s:>8} {s:>8} {s:>7}  ", .{ o, "", "", "" }) catch buf;
+    var b1: [16]u8 = undefined;
+    var b2: [16]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{s:>7} {s:>8} {s:>8} {d:>7}  ", .{ o, fmtCount(&b1, rate), fmtCount(&b2, @floatFromInt(execs)), samples }) catch buf;
+}
+
+const disasm_header = "{s:>7} {s:>8} {s:>8} {s:>7}  ";
+const disasm_header_args = .{ "OFFSET", "EXEC/s", "EXECS", "SAMPLES" };
+
+// ---------------------------------------------------------------------------
 // --dump
 
 fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
@@ -259,9 +323,41 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
             if (src) |sr| _ = try appendClipped(&out, gpa, sr.line(line), 100);
             try out.append(gpa, '\n');
         }
+        if (a.disasm) try dumpDisasm(gpa, io, s, &m, fi, &out);
         s.requestFocus(null);
     }
     writeAll(out.items);
+}
+
+fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi: u32, out: *std.ArrayList(u8)) !void {
+    const owner = view.blockOwner(s, fi);
+    const insns = s.funcInsns(owner);
+    if (insns.len == 0) {
+        try out.appendSlice(gpa, "\n(no disassembly published yet)\n");
+        return;
+    }
+    try out.print(gpa, "\ndisassembly of {s} ({d} instructions):\n" ++ disasm_header ++ "\n", .{s.funcName(owner)} ++ .{insns.len} ++ disasm_header_args);
+    var rows: std.ArrayList(DisRow) = .empty;
+    try disasmRows(gpa, insns, &rows);
+    var srcs: Sources = .{};
+    const start = s.funcs[owner].start;
+    for (rows.items) |row| switch (row) {
+        .source => |sl| {
+            var buf: [256]u8 = undefined;
+            try out.appendSlice(gpa, "                                    ");
+            _ = try appendClipped(out, gpa, sourceRowText(&buf, s, &srcs, gpa, io, sl.file, sl.line), 100);
+            try out.append(gpa, '\n');
+        },
+        .insn => |k| {
+            var buf: [96]u8 = undefined;
+            const execs = if (k < m.insn_exec.items.len) m.insn_exec.items[k] else 0;
+            const rate = if (k < m.insn_rates.rate.items.len) m.insn_rates.rate.items[k] else 0;
+            try out.appendSlice(gpa, insnCols(&buf, start, &insns[k], rate, execs, s.pcSamples(insns[k].addr)));
+            try out.appendSlice(gpa, "    ");
+            _ = try appendClipped(out, gpa, shm.cstr(&insns[k].text), 100);
+            try out.append(gpa, '\n');
+        },
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +389,7 @@ fn termSize() struct { rows: usize, cols: usize } {
     return .{ .rows = 24, .cols = 80 };
 }
 
-const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort };
+const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm };
 
 fn readKeys(buf: []Key) []Key {
     var bytes: [64]u8 = undefined;
@@ -333,6 +429,7 @@ fn readKeys(buf: []Key) []Key {
             'b', 'h', 127, 8 => .back,
             0x1b => if (rest.len == 1) .back else .none,
             's' => .sort,
+            'd' => .disasm,
             else => .none,
         };
         k += 1;
@@ -350,6 +447,10 @@ const Ui = struct {
     line_top: usize = 0,
     src: ?view.Source = null,
     src_file: u32 = shm.none,
+    /// in the line view: show the annotated disassembly instead
+    disasm: bool = false,
+    srcs: Sources = .{},
+    dis_rows: std.ArrayList(DisRow) = .empty,
     io: std.Io,
     status: []const u8 = "",
 
@@ -358,6 +459,10 @@ const Ui = struct {
         switch (key) {
             .quit => return false,
             .sort => ui.m.sort_recent = !ui.m.sort_recent,
+            .disasm => if (ui.in_lines) {
+                ui.disasm = !ui.disasm;
+                ui.line_top = 0;
+            },
             .enter => if (!ui.in_lines and ui.sel < ui.m.order.items.len) {
                 const f = ui.m.order.items[ui.sel];
                 if (s.funcs[f].file == shm.none) {
@@ -500,6 +605,68 @@ const Ui = struct {
         }
     }
 
+    fn renderDisasm(ui: *Ui, gpa: Allocator, out: *std.ArrayList(u8), rows: usize, w: usize, fi: u32) !void {
+        const s = ui.m.s;
+        const m = &ui.m;
+        const owner = view.blockOwner(s, fi);
+        const insns = s.funcInsns(owner);
+
+        var help: [512]u8 = undefined;
+        const hl = std.fmt.bufPrint(&help, " {s}  disassembly of {s}, {d} instructions   d: source   b/esc: back to functions", .{
+            s.funcName(fi), s.funcName(owner), insns.len,
+        }) catch &help;
+        try out.appendSlice(gpa, "\x1b[2m");
+        _ = try appendClipped(out, gpa, hl, w);
+        try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+
+        try out.appendSlice(gpa, "\x1b[1m");
+        var hdr: [128]u8 = undefined;
+        _ = try appendClipped(out, gpa, std.fmt.bufPrint(&hdr, disasm_header ++ "{s:<12}  INSTRUCTION", disasm_header_args ++ .{""}) catch &hdr, w);
+        try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+
+        if (insns.len == 0) {
+            try out.appendSlice(gpa, "  (disassembling...)\x1b[K\r\n");
+            return;
+        }
+        try disasmRows(gpa, insns, &ui.dis_rows);
+        const list_rows = rows -| 3;
+        ui.line_top = @min(ui.line_top, ui.dis_rows.items.len -| list_rows);
+
+        var max_rate: f64 = 0;
+        for (m.insn_rates.rate.items) |r| max_rate = @max(max_rate, r);
+        const start = s.funcs[owner].start;
+        const end = @min(ui.dis_rows.items.len, ui.line_top + list_rows);
+        for (ui.dis_rows.items[ui.line_top..end]) |row| {
+            switch (row) {
+                .source => |sl| {
+                    var buf: [256]u8 = undefined;
+                    // a source line, under the columns: the code below is its
+                    const own = sl.file == s.funcs[fi].file and sl.line >= s.funcs[fi].first_line and sl.line <= s.funcs[fi].last_line;
+                    try out.appendSlice(gpa, if (own) "\x1b[1;36m" else "\x1b[36m");
+                    var used = try appendClipped(out, gpa, "                                       ", w);
+                    used += try appendClipped(out, gpa, sourceRowText(&buf, s, &ui.srcs, gpa, ui.io, sl.file, sl.line), w -| used);
+                },
+                .insn => |k| {
+                    const execs = if (k < m.insn_exec.items.len) m.insn_exec.items[k] else 0;
+                    const rate = if (k < m.insn_rates.rate.items.len) m.insn_rates.rate.items[k] else 0;
+                    const samples = s.pcSamples(insns[k].addr);
+                    var cols: [96]u8 = undefined;
+                    const prefix = insnCols(&cols, start, &insns[k], rate, execs, samples);
+                    if (execs == 0) try out.appendSlice(gpa, "\x1b[2m");
+                    var used = try appendClipped(out, gpa, prefix, w);
+                    if (used + 14 < w) {
+                        try out.appendSlice(gpa, "\x1b[31m");
+                        try bar(out, gpa, if (max_rate > 0) rate / max_rate else 0, 12);
+                        try out.appendSlice(gpa, "\x1b[39m  ");
+                        used += 14;
+                    }
+                    _ = try appendClipped(out, gpa, shm.cstr(&insns[k].text), w -| used);
+                },
+            }
+            try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+        }
+    }
+
     fn renderLines(ui: *Ui, gpa: Allocator, out: *std.ArrayList(u8), rows: usize, w: usize) !void {
         const s = ui.m.s;
         const m = &ui.m;
@@ -507,6 +674,7 @@ const Ui = struct {
             try out.appendSlice(gpa, " switching to exact counting...\x1b[K\r\n");
             return;
         };
+        if (ui.disasm) return ui.renderDisasm(gpa, out, rows, w, fi);
         const f = &s.funcs[fi];
 
         if (ui.src_file != f.file) {
@@ -516,7 +684,7 @@ const Ui = struct {
         }
 
         var help: [512]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   b/esc: back to functions", .{
+        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   d: disassembly   b/esc: back to functions", .{
             s.funcName(fi), s.filePath(f.file), f.first_line, f.last_line, view.instrumentedBlocks(s, fi),
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");

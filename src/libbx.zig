@@ -613,6 +613,7 @@ fn attributeSample(s: Ring.Slot) void {
     const f = publishFunc(m, sym);
     if (f == none) return;
     Session.add(&session.funcs[f].samples, 1);
+    _ = session.addPcSamples(pc, 1);
     if (m.findRow(pc)) |row| {
         _ = session.addLineSamples(publishModuleFile(m, row.file), row.line, 1);
     }
@@ -861,8 +862,12 @@ fn setFocus(func: ?u32, flush: bool) void {
 
 /// Publish the focused function's new blocks and copy out its counters.
 /// Caller holds `lock`.
-fn syncFocus() void {
+fn syncFocus(client_thread: bool) void {
     const f = focus orelse return;
+    if (client_thread) { // (the disassembler needs the client thread's drcontext)
+        const owner = if (f.sym.real) |r| publishFunc(f.mod, r) else f.func;
+        if (owner != none) publishInsns(f.mod, f.sym.real orelse f.sym, owner);
+    }
     const list = func_bbs.get(f.sym.start) orelse return;
     for (list.items) |rec| {
         if (rec.published == none) publishBb(f, rec);
@@ -923,6 +928,99 @@ fn publishBb(f: Focus, rec: *BbRec) void {
     Session.store(&session.n_bbs, idx + 1);
 }
 
+// ---------------------------------------------------------------------------
+// disassembly of focused functions
+
+/// For a PLT stub (`jmp [rip+GOT slot]`), the function its GOT slot points
+/// to, if that's resolved already and in a loaded module.
+fn pltTarget(dc: ?*anyopaque, stub: u64) ?*FuncSym {
+    const instr = c.instr_create(dc) orelse return null;
+    defer c.instr_destroy(dc, instr);
+    var pc = stub;
+    // skip an endbr64 (or anything else before the jump)
+    for (0..2) |_| {
+        c.instr_reset(dc, instr);
+        const next = c.decode(dc, @ptrFromInt(pc), instr) orelse return null;
+        if (c.instr_is_cti(instr) == 0) {
+            pc = @intFromPtr(next);
+            continue;
+        }
+        break;
+    }
+    if (c.instr_is_mbr(instr) == 0 or c.instr_is_return(instr) != 0) return null;
+    const src = c.instr_get_src(instr, 0);
+    if (c.opnd_is_rel_addr(src) == 0 and c.opnd_is_abs_addr(src) == 0) return null;
+    var slot: u64 = 0;
+    if (c.dr_safe_read(c.opnd_get_addr(src), 8, &slot, null) == 0) return null;
+    const m = moduleFor(slot) orelse return null;
+    const f = m.findFunc(slot);
+    return if (f == &m.unknown or f.start != slot) null else f;
+}
+
+/// Publish the disassembly of the out-of-line function `sym` (shared index
+/// `fidx`), once. Caller holds `lock`; client thread only.
+fn publishInsns(m: *ModInfo, sym: *FuncSym, fidx: u32) void {
+    const f = &session.funcs[fidx];
+    if (Session.load(&f.insn_count) != 0) return;
+    const dc = c.dr_get_current_drcontext();
+    const instr = c.instr_create(dc) orelse return;
+    defer c.instr_destroy(dc, instr);
+
+    const first = session.n_insns;
+    var n: u32 = 0;
+    var pc = sym.start;
+    while (pc < sym.end and first + n < shm.max_insns) {
+        var text: [shm.insn_text_len]u8 = undefined;
+        var printed: c_int = 0;
+        const next = c.disassemble_to_buffer(dc, @ptrFromInt(pc), @ptrFromInt(pc), 0, 0, &text, text.len, &printed) orelse break;
+        var len: usize = @intCast(@max(printed, 0));
+        while (len > 0 and (text[len - 1] == ' ' or text[len - 1] == '\n')) len -= 1;
+        var start: usize = 0;
+        while (start < len and text[start] == ' ') start += 1;
+
+        // name direct call and jump targets
+        c.instr_reset(dc, instr);
+        if (c.decode(dc, @ptrFromInt(pc), instr) != null and
+            (c.instr_is_call_direct(instr) != 0 or c.instr_is_ubr(instr) != 0 or c.instr_is_cbr(instr) != 0))
+        {
+            const target = c.instr_get_target(instr);
+            if (c.opnd_is_pc(target) != 0) {
+                const t: u64 = @intFromPtr(c.opnd_get_pc(target));
+                var name_buf: [shm.insn_text_len]u8 = undefined;
+                const name = if (t >= sym.start and t < sym.end)
+                    std.fmt.bufPrint(&name_buf, " <+0x{x}>", .{t - sym.start}) catch ""
+                else if (moduleFor(t)) |tm| blk: {
+                    const ts = tm.findFunc(t);
+                    if (ts == &tm.unknown) if (pltTarget(dc, t)) |real| {
+                        break :blk std.fmt.bufPrint(&name_buf, " <{s}@plt>", .{real.name}) catch "";
+                    };
+                    break :blk if (ts.start == t)
+                        std.fmt.bufPrint(&name_buf, " <{s}>", .{ts.name}) catch ""
+                    else
+                        std.fmt.bufPrint(&name_buf, " <{s}+0x{x}>", .{ ts.name, t - ts.start }) catch "";
+                } else "";
+                const room = @min(name.len, text.len - len);
+                @memcpy(text[len..][0..room], name[0..room]);
+                len += room;
+            }
+        }
+
+        const insn = &session.insns[first + n];
+        insn.* = .{ .addr = pc, .file = none, .line = 0, .len = @intCast(@intFromPtr(next) - pc), .text = @splat(0) };
+        shm.setCstr(&insn.text, text[start..len]);
+        if (m.findRow(pc)) |row| {
+            insn.file = publishModuleFile(m, row.file);
+            insn.line = row.line;
+        }
+        n += 1;
+        pc = @intFromPtr(next);
+    }
+    if (n == 0) return;
+    Session.store(&session.n_insns, first + n);
+    f.insn_first = first;
+    Session.store(&f.insn_count, n);
+}
+
 var last_name_seq: u32 = 0;
 var last_request: u32 = 0;
 
@@ -953,7 +1051,7 @@ fn pollFocusRequests() void {
         last_request = req;
         setFocus(if (req == 0) null else req - 1, true);
     }
-    syncFocus();
+    syncFocus(true);
 }
 
 // ---- instrumentation ----
@@ -1075,7 +1173,7 @@ fn eventExit() callconv(.c) void {
     {
         lock.lock();
         defer lock.unlock();
-        syncFocus();
+        syncFocus(false);
     }
 
     Session.store(&session.exited, 1);
@@ -1163,6 +1261,7 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     if (c.drx_init() == 0) fail("drx_init failed", .{});
     if (c.drsym_init(0) != c.DRSYM_SUCCESS) fail("drsym_init failed", .{});
     c.dr_track_where_am_i();
+    c.disassemble_set_syntax(c.DR_DISASM_INTEL);
     lock.init();
 
     const pid: u32 = @intCast(c.dr_get_process_id());

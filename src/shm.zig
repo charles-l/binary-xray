@@ -7,15 +7,16 @@
 //! the client (glibc) and viewers (native libc) are separate compilations.
 //!
 //! Writers:
-//!  * client thread: modules, files, funcs, line_samples, sample totals, focus_current
+//!  * client thread: modules, files, funcs, line_samples, pc_samples, sample totals, focus_current
 //!  * client thread, as blocks of the focused function get built: bbs, bb_lines
+//!  * client thread, when a function is first focused: insns
 //!  * client thread, summing per-thread block counters: bb_counts
 //!  * viewers: focus_request, focus_name/focus_name_seq
 const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 4;
+pub const version: u32 = 5;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -23,6 +24,9 @@ pub const max_funcs = 32768;
 pub const max_line_slots = 1 << 16; // power of two (open addressing)
 pub const max_bbs = 1 << 16;
 pub const max_bb_lines = 1 << 18;
+pub const max_pc_slots = 1 << 16; // power of two
+pub const max_insns = 1 << 18;
+pub const insn_text_len = 80;
 pub const path_len = 256;
 pub const name_len = 120;
 
@@ -53,11 +57,15 @@ pub const Func = extern struct {
     /// source line range covered by the function's line table (0 if unknown)
     first_line: u32,
     last_line: u32,
+    /// its disassembly: insns[insn_first..][0..insn_count], once
+    /// published (insn_count is stored last; 0 = not yet)
+    insn_first: u32 = 0,
+    insn_count: u32 = 0,
     name: [name_len]u8,
 };
 
-pub const LineSlot = extern struct {
-    /// (file << 32) | line; 0 means empty
+pub const SampleSlot = extern struct {
+    /// line_samples: (file << 32) | line; pc_samples: address. 0 means empty
     key: u64,
     samples: u64,
 };
@@ -78,6 +86,18 @@ pub const BbLine = extern struct {
     /// the inlined call this line's code came from (an id unique within the
     /// function), or `none`: a function inlined twice runs once per copy
     site: u32,
+};
+
+/// One instruction of a disassembled function.
+pub const Insn = extern struct {
+    addr: u64,
+    /// source location (index into `files`, or `none`; line 0 if unknown)
+    file: u32,
+    line: u32,
+    len: u8,
+    _pad: [7]u8 = @splat(0),
+    /// Intel syntax, with call and jump targets named
+    text: [insn_text_len]u8,
 };
 
 pub const Session = extern struct {
@@ -116,15 +136,19 @@ pub const Session = extern struct {
     n_funcs: u32,
     n_bbs: u32,
     n_bb_lines: u32,
+    n_insns: u32,
 
     modules: [max_modules]Module,
     files: [max_files]File,
     funcs: [max_funcs]Func,
-    line_samples: [max_line_slots]LineSlot,
+    line_samples: [max_line_slots]SampleSlot,
+    /// samples per block start address (where samples land, see libbx)
+    pc_samples: [max_pc_slots]SampleSlot,
     bbs: [max_bbs]Bb,
     /// execution counts per basic block, bumped inline by instrumented code
     bb_counts: [max_bbs]u64 align(64),
     bb_lines: [max_bb_lines]BbLine,
+    insns: [max_insns]Insn,
 
     // ---- atomic helpers ----
 
@@ -140,24 +164,18 @@ pub const Session = extern struct {
         _ = @atomicRmw(@TypeOf(p.*), p, .Add, v, .monotonic);
     }
 
-    // ---- line sample table ----
+    // ---- sample tables (open addressing, single writer: the client thread) ----
 
-    fn lineKey(file: u32, line: u32) u64 {
-        return (@as(u64, file) << 32) | line;
+    fn slotHash(key: u64, len: usize) usize {
+        return @intCast((key *% 0x9E3779B97F4A7C15) >> @intCast(64 - @ctz(@as(u64, len))));
     }
 
-    fn lineHash(key: u64) usize {
-        return @intCast((key *% 0x9E3779B97F4A7C15) >> (64 - @ctz(@as(u64, max_line_slots))));
-    }
-
-    /// Single writer (the client thread). Returns false if the table is full.
-    pub fn addLineSamples(s: *Session, file: u32, line: u32, n: u64) bool {
-        if (line == 0 or file == none) return false;
-        const key = lineKey(file, line);
-        var i = lineHash(key);
+    /// Adds `n` samples to `key` (nonzero). Returns false if the table is full.
+    pub fn tableAdd(table: []SampleSlot, key: u64, n: u64) bool {
+        var i = slotHash(key, table.len);
         var probes: usize = 0;
-        while (probes < max_line_slots) : (probes += 1) {
-            const slot = &s.line_samples[i];
+        while (probes < table.len) : (probes += 1) {
+            const slot = &table[i];
             const k = load(&slot.key);
             if (k == key) {
                 add(&slot.samples, n);
@@ -168,24 +186,52 @@ pub const Session = extern struct {
                 store(&slot.key, key);
                 return true;
             }
-            i = (i + 1) & (max_line_slots - 1);
+            i = (i + 1) & (table.len - 1);
         }
         return false;
     }
 
-    pub fn lineSamples(s: *const Session, file: u32, line: u32) u64 {
-        if (line == 0 or file == none) return 0;
-        const key = lineKey(file, line);
-        var i = lineHash(key);
+    pub fn tableGet(table: []const SampleSlot, key: u64) u64 {
+        var i = slotHash(key, table.len);
         var probes: usize = 0;
-        while (probes < max_line_slots) : (probes += 1) {
-            const slot = &s.line_samples[i];
+        while (probes < table.len) : (probes += 1) {
+            const slot = &table[i];
             const k = load(&slot.key);
             if (k == key) return load(&slot.samples);
             if (k == 0) return 0;
-            i = (i + 1) & (max_line_slots - 1);
+            i = (i + 1) & (table.len - 1);
         }
         return 0;
+    }
+
+    fn lineKey(file: u32, line: u32) u64 {
+        return (@as(u64, file) << 32) | line;
+    }
+
+    pub fn addLineSamples(s: *Session, file: u32, line: u32, n: u64) bool {
+        if (line == 0 or file == none) return false;
+        return tableAdd(&s.line_samples, lineKey(file, line), n);
+    }
+
+    pub fn lineSamples(s: *const Session, file: u32, line: u32) u64 {
+        if (line == 0 or file == none) return 0;
+        return tableGet(&s.line_samples, lineKey(file, line));
+    }
+
+    pub fn addPcSamples(s: *Session, pc: u64, n: u64) bool {
+        return pc != 0 and tableAdd(&s.pc_samples, pc, n);
+    }
+
+    pub fn pcSamples(s: *const Session, pc: u64) u64 {
+        return if (pc == 0) 0 else tableGet(&s.pc_samples, pc);
+    }
+
+    /// The disassembly of an (out-of-line) function, once published.
+    pub fn funcInsns(s: *const Session, func: u32) []const Insn {
+        const f = &s.funcs[func];
+        const n = load(&f.insn_count);
+        if (n == 0) return &.{};
+        return s.insns[f.insn_first..][0..n];
     }
 
     // ---- readers ----
@@ -317,7 +363,7 @@ pub fn findSession() ?u32 {
 test "line sample table" {
     const s = try std.testing.allocator.create(Session);
     defer std.testing.allocator.destroy(s);
-    s.* = std.mem.zeroes(Session);
+    @memset(std.mem.asBytes(s), 0);
 
     try std.testing.expect(s.addLineSamples(3, 10, 5));
     try std.testing.expect(s.addLineSamples(3, 10, 2));
@@ -331,7 +377,7 @@ test "line sample table" {
 test "line sample table fills up gracefully" {
     const s = try std.testing.allocator.create(Session);
     defer std.testing.allocator.destroy(s);
-    s.* = std.mem.zeroes(Session);
+    @memset(std.mem.asBytes(s), 0);
     var i: u32 = 1;
     while (i <= max_line_slots) : (i += 1) try std.testing.expect(s.addLineSamples(1, i, 1));
     try std.testing.expect(!s.addLineSamples(2, 1, 1));
@@ -341,7 +387,7 @@ test "line sample table fills up gracefully" {
 test "focus requests" {
     const s = try std.testing.allocator.create(Session);
     defer std.testing.allocator.destroy(s);
-    s.* = std.mem.zeroes(Session);
+    @memset(std.mem.asBytes(s), 0);
     try std.testing.expectEqual(@as(?u32, null), s.currentFocus());
     s.requestFocus(4);
     try std.testing.expectEqual(@as(u32, 5), s.focus_request);
