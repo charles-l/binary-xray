@@ -12,7 +12,8 @@ const Session = shm.Session;
 const Allocator = std.mem.Allocator;
 
 const usage =
-    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm]] [--wait SECONDS] [-n ROWS]]
+    \\usage: bxtop [-p PID] [--dump [--focus FUNCTION [--disasm]] [--callers|--callees FUNCTION]
+    \\                            [--wait SECONDS] [-n ROWS]]
     \\
     \\Attaches to the newest running `drrun -c libbx.so` session (or PID's).
     \\
@@ -22,9 +23,12 @@ const usage =
     \\  --wait SECONDS  (with --dump) how long to measure for (default 1)
     \\  -n ROWS         (with --dump) how many functions to list (default 20)
     \\  --disasm        (with --focus) also print its annotated disassembly
+    \\  --callers NAME  (with --dump) also print who calls NAME (sampled call paths)
+    \\  --callees NAME  (with --dump) also print what NAME calls
     \\
     \\keys: up/down/j/k move, pgup/pgdn page, enter focus function (exact line counts),
-    \\      b/esc/left back to functions, d toggle disassembly, s toggle sort (recent/total), q quit
+    \\      c callers/callees of the function, b/esc/left back, d toggle disassembly,
+    \\      s cycle sort (recent/total/inclusive), q quit
     \\
 ;
 
@@ -35,6 +39,7 @@ const Args = struct {
     wait_s: f64 = 1,
     rows: usize = 20,
     disasm: bool = false,
+    tree: ?struct { name: []const u8, dir: view.Direction } = null,
 };
 
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
@@ -53,6 +58,9 @@ fn parseArgs(init: std.process.Init) Args {
         } else if (std.mem.eql(u8, arg, "-p")) {
             const v = it.next() orelse die("-p needs a pid", .{});
             a.pid = std.fmt.parseInt(u32, v, 10) catch die("bad pid: {s}", .{v});
+        } else if (std.mem.eql(u8, arg, "--callers") or std.mem.eql(u8, arg, "--callees")) {
+            const name = it.next() orelse die("{s} needs a function name", .{arg});
+            a.tree = .{ .name = name, .dir = if (std.mem.eql(u8, arg, "--callers")) .callers else .callees };
         } else if (std.mem.eql(u8, arg, "--disasm")) {
             a.disasm = true;
         } else if (std.mem.eql(u8, arg, "--dump")) {
@@ -92,15 +100,39 @@ fn writeAll(bytes: []const u8) void {
 // ---------------------------------------------------------------------------
 // shared model
 
+const Sort = enum {
+    recent,
+    total,
+    inclusive,
+
+    fn next(so: Sort) Sort {
+        return switch (so) {
+            .recent => .total,
+            .total => .inclusive,
+            .inclusive => .recent,
+        };
+    }
+
+    fn label(so: Sort) []const u8 {
+        return switch (so) {
+            .recent => "recent samples",
+            .total => "total samples",
+            .inclusive => "samples including callees",
+        };
+    }
+};
+
 const Model = struct {
     s: *Session,
     samples: std.ArrayList(u64) = .empty,
     rates: view.Rates = .{},
+    /// samples including callees (from the sampled call stacks)
+    incl: std.ArrayList(u64) = .empty,
     order: std.ArrayList(u32) = .empty,
     total_rate: f64 = 0,
     sample_rate: view.Rates = .{},
     last_t: f64,
-    sort_recent: bool = true,
+    sort: Sort = .recent,
 
     // focused function
     exec: std.ArrayList(u64) = .empty,
@@ -120,17 +152,28 @@ const Model = struct {
         try view.funcSamples(gpa, m.s, &m.samples);
         try m.rates.update(gpa, m.samples.items, dt, alpha);
         try m.sample_rate.update(gpa, &.{Session.load(&m.s.total_samples)}, dt, alpha);
+        try view.inclusiveSamples(gpa, m.s, &m.incl);
+        m.incl.items.len = @min(m.incl.items.len, m.samples.items.len);
+        try m.incl.appendNTimes(gpa, 0, m.samples.items.len - m.incl.items.len);
         m.total_rate = 0;
         for (m.rates.rate.items) |r| m.total_rate += r;
 
         m.order.clearRetainingCapacity();
-        for (0..m.samples.items.len) |i| try m.order.append(gpa, @intCast(i));
+        for (0..m.samples.items.len) |i| {
+            // functions only ever seen as callers have no samples of their own
+            if (m.samples.items[i] == 0 and m.incl.items[i] == 0) continue;
+            try m.order.append(gpa, @intCast(i));
+        }
         std.mem.sort(u32, m.order.items, m, struct {
             fn lt(mm: *const Model, a: u32, b: u32) bool {
-                if (mm.sort_recent) {
-                    const ra = mm.rates.rate.items[a];
-                    const rb = mm.rates.rate.items[b];
-                    if (ra != rb) return ra > rb;
+                switch (mm.sort) {
+                    .recent => {
+                        const ra = mm.rates.rate.items[a];
+                        const rb = mm.rates.rate.items[b];
+                        if (ra != rb) return ra > rb;
+                    },
+                    .inclusive => if (mm.incl.items[a] != mm.incl.items[b]) return mm.incl.items[a] > mm.incl.items[b],
+                    .total => {},
                 }
                 return mm.samples.items[a] > mm.samples.items[b];
             }
@@ -299,18 +342,21 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         Session.load(&s.dropped_samples),
         s.sample_period_ms,
     });
-    try out.print(gpa, "{s:>7} {s:>7} {s:>9}  {s:<32} {s}\n", .{ "RECENT", "TOTAL", "SAMPLES", "FUNCTION", "LOCATION" });
+    try out.print(gpa, "{s:>7} {s:>7} {s:>7} {s:>9}  {s:<32} {s}\n", .{ "RECENT", "TOTAL", "INCL", "SAMPLES", "FUNCTION", "LOCATION" });
     for (m.order.items[0..@min(a.rows, m.order.items.len)]) |i| {
         const f = &s.funcs[i];
         var loc_buf: [256]u8 = undefined;
-        try out.print(gpa, "{d:>6.1}% {d:>6.1}% {d:>9}  {s:<32} {s}\n", .{
+        try out.print(gpa, "{d:>6.1}% {d:>6.1}% {d:>6.1}% {d:>9}  {s:<32} {s}\n", .{
             pct(m.rates.rate.items[i], m.total_rate),
             pct(@floatFromInt(m.samples.items[i]), @floatFromInt(total)),
+            pct(@floatFromInt(m.incl.items[i]), @floatFromInt(total)),
             m.samples.items[i],
             s.funcName(i),
             location(&loc_buf, s, f),
         });
     }
+
+    if (a.tree) |t| try dumpTree(gpa, s, &m, t.name, t.dir, &out);
 
     if (focused) |fi| {
         const f = &s.funcs[fi];
@@ -327,6 +373,34 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
         s.requestFocus(null);
     }
     writeAll(out.items);
+}
+
+fn dumpTree(gpa: Allocator, s: *const Session, m: *const Model, name: []const u8, dir: view.Direction, out: *std.ArrayList(u8)) !void {
+    // the copy of `name` (out of line, or inlined somewhere) with the most samples
+    var root: ?u32 = null;
+    for (s.publishedFuncs(), 0..) |*f, i| {
+        if (!std.mem.eql(u8, shm.cstr(&f.name), name) or i >= m.incl.items.len) continue;
+        if (root == null or m.incl.items[i] > m.incl.items[root.?]) root = @intCast(i);
+    }
+    const r = root orelse {
+        try out.print(gpa, "\nno samples in a function named '{s}'\n", .{name});
+        return;
+    };
+    var rows: std.ArrayList(view.TreeRow) = .empty;
+    try view.callTree(gpa, s, r, dir, 0.005, 64, &rows);
+    const total = rows.items[0].samples;
+    try out.print(gpa, "\n{s} of {s} ({d} samples incl. callees):\n{s:>7} {s:>9}  {s}\n", .{
+        if (dir == .callers) "callers" else "callees", name, total, "SHARE", "SAMPLES", "CALL PATH",
+    });
+    for (rows.items) |row| {
+        var loc: [256]u8 = undefined;
+        try out.print(gpa, "{d:>6.1}% {d:>9}  ", .{ pct(@floatFromInt(row.samples), @floatFromInt(total)), row.samples });
+        if (row.depth > 0) {
+            for (1..row.depth) |_| try out.appendSlice(gpa, "   ");
+            try out.appendSlice(gpa, if (dir == .callers) "<- " else "-> ");
+        }
+        try out.print(gpa, "{s}  {s}\n", .{ s.funcName(row.func), location(&loc, s, &s.funcs[row.func]) });
+    }
 }
 
 fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi: u32, out: *std.ArrayList(u8)) !void {
@@ -389,7 +463,7 @@ fn termSize() struct { rows: usize, cols: usize } {
     return .{ .rows = 24, .cols = 80 };
 }
 
-const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm };
+const Key = enum { none, quit, up, down, page_up, page_down, home, end, enter, back, sort, disasm, tree };
 
 fn readKeys(buf: []Key) []Key {
     var bytes: [64]u8 = undefined;
@@ -430,6 +504,7 @@ fn readKeys(buf: []Key) []Key {
             0x1b => if (rest.len == 1) .back else .none,
             's' => .sort,
             'd' => .disasm,
+            'c' => .tree,
             else => .none,
         };
         k += 1;
@@ -449,68 +524,74 @@ const Ui = struct {
     src_file: u32 = shm.none,
     /// in the line view: show the annotated disassembly instead
     disasm: bool = false,
+    tree: ?struct { name: []const u8, dir: view.Direction } = null,
     srcs: Sources = .{},
     dis_rows: std.ArrayList(DisRow) = .empty,
+    /// call tree view (callers or callees of `tree_root`)
+    in_tree: bool = false,
+    tree_root: u32 = 0,
+    tree_dir: view.Direction = .callers,
+    tree_rows: std.ArrayList(view.TreeRow) = .empty,
+    tree_sel: usize = 0,
+    tree_top: usize = 0,
     io: std.Io,
     status: []const u8 = "",
 
     fn handle(ui: *Ui, key: Key, page: usize) bool {
         const s = ui.m.s;
+        // what up/down move: the line view scrolls, the lists move a selection
+        const cursor: *usize = if (ui.in_lines) &ui.line_top else if (ui.in_tree) &ui.tree_sel else &ui.sel;
         switch (key) {
             .quit => return false,
-            .sort => ui.m.sort_recent = !ui.m.sort_recent,
+            .sort => ui.m.sort = ui.m.sort.next(),
+            .tree => if (ui.in_lines) {} else if (ui.in_tree) {
+                ui.tree_dir = if (ui.tree_dir == .callers) .callees else .callers;
+                ui.tree_sel = 0;
+            } else if (ui.sel < ui.m.order.items.len) {
+                ui.in_tree = true;
+                ui.tree_root = ui.m.order.items[ui.sel];
+                ui.tree_dir = .callers;
+                ui.tree_sel = 0;
+                ui.tree_top = 0;
+            },
             .disasm => if (ui.in_lines) {
                 ui.disasm = !ui.disasm;
                 ui.line_top = 0;
             },
-            .enter => if (!ui.in_lines and ui.sel < ui.m.order.items.len) {
-                const f = ui.m.order.items[ui.sel];
-                if (s.funcs[f].file == shm.none) {
-                    ui.status = "no line info for that function (built without -g?)";
-                } else {
-                    s.requestFocus(f);
-                    ui.in_lines = true;
-                    ui.line_top = 0;
-                    ui.status = "";
-                }
+            .enter => if (ui.in_lines) {} else if (ui.in_tree) {
+                const n = ui.tree_rows.items.len;
+                if (n > 0) ui.zoomInto(ui.tree_rows.items[@min(ui.tree_sel, n - 1)].func);
+            } else if (ui.m.order.items.len > 0) {
+                ui.zoomInto(ui.m.order.items[@min(ui.sel, ui.m.order.items.len - 1)]);
             },
+            // from the line view back to where we came from (and stop counting)
             .back => if (ui.in_lines) {
                 s.requestFocus(null);
                 ui.in_lines = false;
-            },
-            .up => if (ui.in_lines) {
-                ui.line_top -|= 1;
             } else {
-                ui.sel -|= 1;
+                ui.in_tree = false;
             },
-            .down => if (ui.in_lines) {
-                ui.line_top += 1;
-            } else {
-                ui.sel += 1;
-            },
-            .page_up => if (ui.in_lines) {
-                ui.line_top -|= page;
-            } else {
-                ui.sel -|= page;
-            },
-            .page_down => if (ui.in_lines) {
-                ui.line_top += page;
-            } else {
-                ui.sel += page;
-            },
-            .home => if (ui.in_lines) {
-                ui.line_top = 0;
-            } else {
-                ui.sel = 0;
-            },
-            .end => if (ui.in_lines) {
-                ui.line_top = std.math.maxInt(usize) / 2;
-            } else {
-                ui.sel = std.math.maxInt(usize) / 2;
-            },
+            .up => cursor.* -|= 1,
+            .down => cursor.* += 1,
+            .page_up => cursor.* -|= page,
+            .page_down => cursor.* += page,
+            .home => cursor.* = 0,
+            .end => cursor.* = std.math.maxInt(usize) / 2,
             .none => {},
         }
         return true;
+    }
+
+    /// Switch to the line view of `f`, counting it exactly.
+    fn zoomInto(ui: *Ui, f: u32) void {
+        if (ui.m.s.funcs[f].file == shm.none) {
+            ui.status = "no line info for that function (built without -g?)";
+            return;
+        }
+        ui.m.s.requestFocus(f);
+        ui.in_lines = true;
+        ui.line_top = 0;
+        ui.status = "";
     }
 
     fn render(ui: *Ui, gpa: Allocator, out: *std.ArrayList(u8)) !void {
@@ -540,18 +621,67 @@ const Ui = struct {
 
         if (ui.in_lines) {
             try ui.renderLines(gpa, out, size.rows - 1, w);
+        } else if (ui.in_tree) {
+            try ui.renderTree(gpa, out, size.rows - 1, w);
         } else {
             try ui.renderFuncs(gpa, out, size.rows - 1, w);
         }
         try out.appendSlice(gpa, "\x1b[J");
     }
 
+    fn renderTree(ui: *Ui, gpa: Allocator, out: *std.ArrayList(u8), rows: usize, w: usize) !void {
+        const s = ui.m.s;
+        try view.callTree(gpa, s, ui.tree_root, ui.tree_dir, 0.002, 64, &ui.tree_rows);
+        const total = if (ui.tree_rows.items.len > 0) ui.tree_rows.items[0].samples else 0;
+
+        var help: [256]u8 = undefined;
+        const hl = std.fmt.bufPrint(&help, " {s} of {s} ({d} samples incl. callees)   c: show {s}   enter: exact line counts   b: back", .{
+            if (ui.tree_dir == .callers) "callers" else "callees",
+            s.funcName(ui.tree_root),
+            total,
+            if (ui.tree_dir == .callers) "callees" else "callers",
+        }) catch &help;
+        try out.appendSlice(gpa, "\x1b[2m");
+        _ = try appendClipped(out, gpa, hl, w);
+        try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+        try out.appendSlice(gpa, "\x1b[1m");
+        var hdr: [128]u8 = undefined;
+        _ = try appendClipped(out, gpa, std.fmt.bufPrint(&hdr, "  {s:>7} {s:>9}  {s}", .{ "SHARE", "SAMPLES", if (ui.tree_dir == .callers) "CALL PATH (callers below)" else "CALL TREE (callees below)" }) catch &hdr, w);
+        try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+
+        const list_rows = rows -| 3;
+        const n = ui.tree_rows.items.len;
+        if (n == 0) {
+            try out.appendSlice(gpa, "  (no call stacks sampled yet)\x1b[K\r\n");
+            return;
+        }
+        ui.tree_sel = @min(ui.tree_sel, n - 1);
+        if (ui.tree_sel < ui.tree_top) ui.tree_top = ui.tree_sel;
+        if (ui.tree_sel >= ui.tree_top + list_rows) ui.tree_top = ui.tree_sel + 1 - list_rows;
+        for (ui.tree_rows.items[ui.tree_top..@min(n, ui.tree_top + list_rows)], ui.tree_top..) |row, i| {
+            try out.appendSlice(gpa, if (i == ui.tree_sel) "\x1b[7m" else "");
+            var line: [64]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&line, "  {d:>6.1}% {d:>9}  ", .{ pct(@floatFromInt(row.samples), @floatFromInt(total)), row.samples }) catch &line;
+            var used = try appendClipped(out, gpa, prefix, w);
+            if (row.depth > 0) {
+                for (1..row.depth) |_| used += try appendClipped(out, gpa, "   ", w -| used);
+                used += try appendClipped(out, gpa, if (ui.tree_dir == .callers) "← " else "→ ", w -| used);
+            }
+            used += try appendClipped(out, gpa, s.funcName(row.func), w -| used);
+            used += try appendClipped(out, gpa, "  ", w -| used);
+            var loc: [256]u8 = undefined;
+            try out.appendSlice(gpa, "\x1b[2m");
+            _ = try appendClipped(out, gpa, location(&loc, s, &s.funcs[row.func]), w -| used);
+            try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+        }
+    }
+
     fn renderFuncs(ui: *Ui, gpa: Allocator, out: *std.ArrayList(u8), rows: usize, w: usize) !void {
         const s = ui.m.s;
         const m = &ui.m;
         var help: [200]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " sorted by {s} (s)   enter: exact line counts   q: quit   {s}", .{
-            if (m.sort_recent) "recent samples" else "total samples",
+        const hl = std.fmt.bufPrint(&help, " sorted by {s} (s)   enter: exact line counts   c: callers/callees   q: quit   {s}", .{
+            m.sort.label(),
             ui.status,
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");
@@ -560,7 +690,7 @@ const Ui = struct {
 
         var hdr: [128]u8 = undefined;
         try out.appendSlice(gpa, "\x1b[1m");
-        _ = try appendClipped(out, gpa, std.fmt.bufPrint(&hdr, "  {s:>7} {s:>7} {s:>9}  {s:<16}  FUNCTION", .{ "RECENT", "TOTAL", "SAMPLES", "" }) catch &hdr, w);
+        _ = try appendClipped(out, gpa, std.fmt.bufPrint(&hdr, "  {s:>7} {s:>7} {s:>7} {s:>9}  {s:<16}  FUNCTION", .{ "RECENT", "TOTAL", "INCL", "SAMPLES", "" }) catch &hdr, w);
         try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
 
         const list_rows = rows -| 3;
@@ -582,10 +712,11 @@ const Ui = struct {
             var line: [512]u8 = undefined;
             var loc: [256]u8 = undefined;
             const marker: []const u8 = if (focus == fi) "*" else " ";
-            const prefix = std.fmt.bufPrint(&line, "{s} {d:>6.1}% {d:>6.1}% {d:>9}  ", .{
+            const prefix = std.fmt.bufPrint(&line, "{s} {d:>6.1}% {d:>6.1}% {d:>6.1}% {d:>9}  ", .{
                 marker,
                 recent,
                 pct(@floatFromInt(m.samples.items[fi]), total),
+                pct(@floatFromInt(m.incl.items[fi]), total),
                 m.samples.items[fi],
             }) catch &line;
             _ = try appendClipped(out, gpa, prefix, w);
@@ -684,7 +815,7 @@ const Ui = struct {
         }
 
         var help: [512]u8 = undefined;
-        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   d: disassembly   b/esc: back to functions", .{
+        const hl = std.fmt.bufPrint(&help, " {s}  {s}:{d}-{d}   {d} blocks counted exactly   d: disassembly   b/esc: back", .{
             s.funcName(fi), s.filePath(f.file), f.first_line, f.last_line, view.instrumentedBlocks(s, fi),
         }) catch &help;
         try out.appendSlice(gpa, "\x1b[2m");

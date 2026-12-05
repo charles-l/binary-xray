@@ -43,15 +43,18 @@ drrun -c zig-out/lib/libbx.so [-sample_ms N] [function] -- path/to/executable [a
 Viewers attach to the newest running session (`-p PID` picks one). Each instrumented
 process publishes a session at `/dev/shm/bx.<pid>`.
 
-**bxtop** lists functions by their share of CPU samples, recent and total. Select one
+**bxtop** lists functions by their share of CPU samples: recent, total, and including
+callees (INCL). `c` shows who calls the selected function, along the sampled call
+paths, and `c` again what it calls. Select one
 with `↑`/`↓` (or `j`/`k`) and press `enter` to zoom in: from then on every basic block
 of that function is counted exactly, and bxtop shows per-line executions per second,
 total executions and samples next to the source. `d` switches to its disassembly,
 annotated the same way per instruction and grouped under source lines (handy at `-O2`,
 where lines are a rough guide). `b`/`esc` goes back (and stops
-counting), `s` toggles sorting by recent or total samples, `q` quits.
+counting), `s` cycles sorting by recent, total or inclusive samples, `q` quits.
 
-`bxtop --dump [--focus NAME [--disasm]] [--wait SECONDS] [-n ROWS]` prints the same tables once,
+`bxtop --dump [--focus NAME [--disasm]] [--callers|--callees NAME] [--wait SECONDS] [-n ROWS]`
+prints the same tables once,
 for scripts.
 
 **bxgui** shows the source file of the focused function with lines lit up by how often
@@ -79,3 +82,7 @@ drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
 * **Inlined code:** the binary's DWARF says which code was inlined from which function, so
   optimized builds still show `heavy` (as `heavy (inlined into worker)`), and focusing it
   counts its lines exactly; a line inlined into several places adds up over its copies.
+* **Call paths:** each sample also walks the frame-pointer chain (up to 20 return
+  addresses). Callers are only as good as the frame pointers: build with
+  `-fno-omit-frame-pointer` (some distributions' libraries, glibc included, are built
+  without), and a sample in a leaf function that sets up no frame skips its caller.

@@ -7,7 +7,7 @@
 //! the client (glibc) and viewers (native libc) are separate compilations.
 //!
 //! Writers:
-//!  * client thread: modules, files, funcs, line_samples, pc_samples, sample totals, focus_current
+//!  * client thread: modules, files, funcs, line_samples, pc_samples, stacks, sample totals, focus_current
 //!  * client thread, as blocks of the focused function get built: bbs, bb_lines
 //!  * client thread, when a function is first focused: insns
 //!  * client thread, summing per-thread block counters: bb_counts
@@ -16,7 +16,7 @@ const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 5;
+pub const version: u32 = 6;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -27,6 +27,9 @@ pub const max_bb_lines = 1 << 18;
 pub const max_pc_slots = 1 << 16; // power of two
 pub const max_insns = 1 << 18;
 pub const insn_text_len = 80;
+pub const max_stacks = 1 << 15;
+/// frames kept per sampled call stack (innermost first)
+pub const max_depth = 24;
 pub const path_len = 256;
 pub const name_len = 120;
 
@@ -88,6 +91,21 @@ pub const BbLine = extern struct {
     site: u32,
 };
 
+/// A distinct sampled call stack, as functions (indexes into `funcs`,
+/// inlined functions included), innermost first.
+pub const Stack = extern struct {
+    samples: u64,
+    depth: u32,
+    /// whether frames beyond `max_depth` were cut off (or the walk stopped
+    /// at a function without a frame pointer)
+    truncated: u32,
+    frames: [max_depth]u32,
+
+    pub fn slice(st: *const Stack) []const u32 {
+        return st.frames[0..@min(st.depth, max_depth)];
+    }
+};
+
 /// One instruction of a disassembled function.
 pub const Insn = extern struct {
     addr: u64,
@@ -137,6 +155,7 @@ pub const Session = extern struct {
     n_bbs: u32,
     n_bb_lines: u32,
     n_insns: u32,
+    n_stacks: u32,
 
     modules: [max_modules]Module,
     files: [max_files]File,
@@ -149,6 +168,7 @@ pub const Session = extern struct {
     bb_counts: [max_bbs]u64 align(64),
     bb_lines: [max_bb_lines]BbLine,
     insns: [max_insns]Insn,
+    stacks: [max_stacks]Stack,
 
     // ---- atomic helpers ----
 
@@ -235,6 +255,10 @@ pub const Session = extern struct {
     }
 
     // ---- readers ----
+
+    pub fn publishedStacks(s: *const Session) []const Stack {
+        return s.stacks[0..@min(load(&s.n_stacks), max_stacks)];
+    }
 
     pub fn publishedFuncs(s: *const Session) []const Func {
         return s.funcs[0..@min(load(&s.n_funcs), max_funcs)];

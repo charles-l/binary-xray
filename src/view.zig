@@ -124,6 +124,105 @@ pub fn insnExecCounts(gpa: std.mem.Allocator, s: *const Session, func: u32, out:
     }
 }
 
+/// Samples of every published function including its callees: the number
+/// of sampled stacks it appears in (once per stack, for recursion).
+pub fn inclusiveSamples(gpa: std.mem.Allocator, s: *const Session, out: *std.ArrayList(u64)) !void {
+    const n = @min(Session.load(&s.n_funcs), shm.max_funcs);
+    out.clearRetainingCapacity();
+    try out.appendNTimes(gpa, 0, n);
+    for (s.publishedStacks()) |*st| {
+        const frames = st.slice();
+        const samples = Session.load(&st.samples);
+        for (frames, 0..) |f, i| {
+            if (f >= n) continue;
+            if (std.mem.indexOfScalar(u32, frames[0..i], f) != null) continue; // counted already
+            out.items[f] += samples;
+        }
+    }
+}
+
+pub const Direction = enum {
+    /// who calls the root, and who calls them...
+    callers,
+    /// what the root calls, and what they call...
+    callees,
+};
+
+pub const TreeRow = struct {
+    func: u32,
+    depth: u32,
+    /// samples of the root that went through this path
+    samples: u64,
+};
+
+/// The call tree around `root` from the sampled stacks, flattened depth
+/// first with the hottest branches first. Branches with less than
+/// `min_fraction` of the root's samples are left out. The first row is the
+/// root itself, with its inclusive samples.
+pub fn callTree(gpa: std.mem.Allocator, s: *const Session, root: u32, dir: Direction, min_fraction: f64, max_depth: u32, out: *std.ArrayList(TreeRow)) !void {
+    out.clearRetainingCapacity();
+    const Node = struct { func: u32, samples: u64, children: std.ArrayList(u32) = .empty };
+    var nodes: std.ArrayList(Node) = .empty;
+    defer {
+        for (nodes.items) |*nd| nd.children.deinit(gpa);
+        nodes.deinit(gpa);
+    }
+    try nodes.append(gpa, .{ .func = root, .samples = 0 });
+
+    for (s.publishedStacks()) |*st| {
+        const frames = st.slice();
+        const samples = Session.load(&st.samples);
+        // callers: from the innermost occurrence outwards;
+        // callees: from the outermost occurrence inwards
+        const k = switch (dir) {
+            .callers => std.mem.indexOfScalar(u32, frames, root),
+            .callees => std.mem.lastIndexOfScalar(u32, frames, root),
+        } orelse continue;
+        nodes.items[0].samples += samples;
+        var cur: u32 = 0;
+        var depth: u32 = 0;
+        var i = k;
+        while (depth < max_depth) : (depth += 1) {
+            const f = switch (dir) {
+                .callers => if (i + 1 < frames.len) frames[i + 1] else break,
+                .callees => if (i > 0) frames[i - 1] else break,
+            };
+            i = if (dir == .callers) i + 1 else i - 1;
+            const child = for (nodes.items[cur].children.items) |ch| {
+                if (nodes.items[ch].func == f) break ch;
+            } else blk: {
+                const idx: u32 = @intCast(nodes.items.len);
+                try nodes.append(gpa, .{ .func = f, .samples = 0 });
+                try nodes.items[cur].children.append(gpa, idx);
+                break :blk idx;
+            };
+            nodes.items[child].samples += samples;
+            cur = child;
+        }
+    }
+
+    const total = nodes.items[0].samples;
+    const min: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(total)) * min_fraction));
+    // depth-first, hottest child first
+    const Ctx = struct {
+        nodes: []Node,
+        fn walk(ctx: @This(), g: std.mem.Allocator, o: *std.ArrayList(TreeRow), idx: u32, depth: u32, min_samples: u64) !void {
+            const nd = &ctx.nodes[idx];
+            try o.append(g, .{ .func = nd.func, .depth = depth, .samples = nd.samples });
+            std.mem.sort(u32, nd.children.items, ctx.nodes, struct {
+                fn gt(ns: []Node, a: u32, b: u32) bool {
+                    return ns[a].samples > ns[b].samples;
+                }
+            }.gt);
+            for (nd.children.items) |ch| {
+                if (ctx.nodes[ch].samples < @max(min_samples, 1)) continue;
+                try ctx.walk(g, o, ch, depth + 1, min_samples);
+            }
+        }
+    };
+    try (Ctx{ .nodes = nodes.items }).walk(gpa, out, 0, 0, min);
+}
+
 /// Number of blocks instrumented for `func`.
 pub fn instrumentedBlocks(s: *const Session, func: u32) usize {
     const owner = blockOwner(s, func);
@@ -299,4 +398,49 @@ test "instruction exec counts sum overlapping blocks" {
     defer out.deinit(gpa);
     try insnExecCounts(gpa, s, 0, &out);
     try std.testing.expectEqualSlices(u64, &.{ 3, 3, 7, 7 }, out.items);
+}
+
+test "call trees and inclusive samples" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    @memset(std.mem.asBytes(s), 0);
+    // funcs: 0 main, 1 worker, 2 heavy, 3 light, 4 other
+    s.n_funcs = 5;
+    const add = struct {
+        fn f(ss: *Session, samples: u64, frames: []const u32) void {
+            const st = &ss.stacks[ss.n_stacks];
+            st.samples = samples;
+            st.depth = @intCast(frames.len);
+            @memcpy(st.frames[0..frames.len], frames);
+            ss.n_stacks += 1;
+        }
+    }.f;
+    add(s, 80, &.{ 2, 1, 0 }); // heavy <- worker <- main
+    add(s, 10, &.{ 3, 1, 0 }); // light <- worker <- main
+    add(s, 5, &.{ 2, 4, 0 }); // heavy <- other <- main
+    add(s, 5, &.{ 1, 0 }); // worker itself
+
+    var incl: std.ArrayList(u64) = .empty;
+    defer incl.deinit(gpa);
+    try inclusiveSamples(gpa, s, &incl);
+    try std.testing.expectEqualSlices(u64, &.{ 100, 95, 85, 10, 5 }, incl.items);
+
+    var rows: std.ArrayList(TreeRow) = .empty;
+    defer rows.deinit(gpa);
+    try callTree(gpa, s, 2, .callers, 0, 16, &rows);
+    try std.testing.expectEqualSlices(TreeRow, &.{
+        .{ .func = 2, .depth = 0, .samples = 85 },
+        .{ .func = 1, .depth = 1, .samples = 80 },
+        .{ .func = 0, .depth = 2, .samples = 80 },
+        .{ .func = 4, .depth = 1, .samples = 5 },
+        .{ .func = 0, .depth = 2, .samples = 5 },
+    }, rows.items);
+
+    try callTree(gpa, s, 1, .callees, 0.1, 16, &rows);
+    try std.testing.expectEqualSlices(TreeRow, &.{
+        .{ .func = 1, .depth = 0, .samples = 95 },
+        .{ .func = 2, .depth = 1, .samples = 80 },
+        .{ .func = 3, .depth = 1, .samples = 10 },
+    }, rows.items);
 }

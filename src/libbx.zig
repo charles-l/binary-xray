@@ -109,17 +109,29 @@ const Mutex = struct {
 // sequence number it was written for so the reader can tell when it's ready.
 
 const Ring = struct {
-    const size = 1 << 14;
-    const Slot = struct { seq: u64 = 0, tag: u64 = 0 };
+    const size = 1 << 13;
+    /// return addresses kept per sample
+    const max_frames = 20;
+    const Slot = struct {
+        seq: u64 = 0,
+        tag: u64 = 0,
+        n_frames: u32 = 0,
+        /// whether the frame-pointer walk stopped before the outermost frame
+        truncated: bool = false,
+        frames: [max_frames]u64 = undefined,
+    };
 
     slots: [size]Slot = @splat(.{}),
     head: u64 = 0,
     tail: u64 = 0, // reader-only
 
-    fn push(r: *Ring, tag: u64) void {
+    fn push(r: *Ring, tag: u64, frames: []const u64, truncated: bool) void {
         const i = @atomicRmw(u64, &r.head, .Add, 1, .monotonic);
         const slot = &r.slots[i % size];
         slot.tag = tag;
+        slot.n_frames = @intCast(frames.len);
+        slot.truncated = truncated;
+        @memcpy(slot.frames[0..frames.len], frames);
         @atomicStore(u64, &slot.seq, i + 1, .release);
     }
 
@@ -536,6 +548,57 @@ fn lookupInlined(m: *ModInfo, name: []const u8) ?*FuncSym {
 // ---------------------------------------------------------------------------
 // sampling
 
+/// Per app thread, for the sampler's stack walk (pointer in a raw TLS slot).
+const ThreadInfo = struct {
+    /// top of the thread's stack, once known (0 = not yet)
+    stack_top: u64 = 0,
+    /// a stack pointer seen by the sampler, for the client thread to look up
+    /// the stack's bounds from (the sampler can't query memory itself)
+    pending_sp: u64 = 0,
+};
+/// all live threads' infos (under `lock`)
+var thread_infos: std.ArrayList(*ThreadInfo) = .empty;
+
+fn threadInfo() ?*ThreadInfo {
+    const base: [*]u8 = @ptrCast(c.dr_get_dr_segment_base(tls_seg) orelse return null);
+    const p = @as(*usize, @ptrCast(@alignCast(base + tls_offs + tls_thread_info))).*;
+    return if (p == 0) null else @ptrFromInt(p);
+}
+
+/// Client thread: find the stacks of threads the sampler has seen.
+fn resolveStackTops() void {
+    lock.lock();
+    defer lock.unlock();
+    for (thread_infos.items) |info| {
+        if (@atomicLoad(u64, &info.stack_top, .monotonic) != 0) continue;
+        const sp = @atomicLoad(u64, &info.pending_sp, .monotonic);
+        if (sp == 0) continue;
+        var mi: c.dr_mem_info_t = undefined;
+        if (c.dr_query_memory_ex(@ptrFromInt(sp), &mi) == 0) continue;
+        @atomicStore(u64, &info.stack_top, @intFromPtr(mi.base_pc) + mi.size, .monotonic);
+    }
+}
+
+/// Walk the frame-pointer chain from `bp`, keeping to [sp, top): return
+/// addresses, innermost first. Stops at a frame that doesn't look like one
+/// (e.g. code built without frame pointers); returns whether it ran out of
+/// room rather than reaching the end.
+fn walkFrames(sp: u64, bp_in: u64, top: u64, out: []u64, n: *usize) bool {
+    var bp = bp_in;
+    n.* = 0;
+    while (bp >= sp and bp % 8 == 0 and bp + 16 <= top) {
+        if (n.* == out.len) return true;
+        const frame: *const [2]u64 = @ptrFromInt(bp);
+        const ret = frame[1];
+        if (ret < 4096) break;
+        out[n.*] = ret;
+        n.* += 1;
+        if (frame[0] <= bp) break;
+        bp = frame[0];
+    }
+    return false;
+}
+
 fn onSample(drcontext: ?*anyopaque, mcontext: [*c]c.dr_mcontext_t) callconv(.c) void {
     // Runs in a signal handler: no locks of our own, no allocation.
     //
@@ -550,24 +613,43 @@ fn onSample(drcontext: ?*anyopaque, mcontext: [*c]c.dr_mcontext_t) callconv(.c) 
     var tag: ?*anyopaque = null;
     const where = c.dr_where_am_i(drcontext, pc, &tag);
     Session.add(&session.total_samples, 1);
-    if (where == c.DR_WHERE_FCACHE and tag != null) {
-        Session.add(&session.app_samples, 1);
-        ring.push(@intFromPtr(tag));
-    } else {
+    if (where != c.DR_WHERE_FCACHE or tag == null) {
         Session.add(&session.other_samples, 1);
+        return;
     }
+    Session.add(&session.app_samples, 1);
+
+    // Callers, from the frame-pointer chain. In the code cache, rsp and rbp
+    // hold the app's values, and return addresses on the stack are app pcs.
+    var frames: [Ring.max_frames]u64 = undefined;
+    var n: usize = 0;
+    var truncated = false;
+    if (threadInfo()) |info| {
+        const sp: u64 = mcontext.*.unnamed_3.rsp;
+        const top = @atomicLoad(u64, &info.stack_top, .monotonic);
+        if (top == 0) {
+            @atomicStore(u64, &info.pending_sp, sp, .monotonic);
+        } else {
+            truncated = walkFrames(sp, mcontext.*.unnamed_2.rbp, top, &frames, &n);
+        }
+    }
+    ring.push(@intFromPtr(tag), frames[0..n], truncated);
 }
 
 fn eventThreadInit(drcontext: ?*anyopaque) callconv(.c) void {
     _ = drcontext;
     const arr = allocCounters();
+    const info = gpa.create(ThreadInfo) catch fail("out of memory", .{});
+    info.* = .{};
     const base: [*]u8 = @ptrCast(c.dr_get_dr_segment_base(tls_seg) orelse fail("no TLS segment", .{}));
     @as(*usize, @ptrCast(@alignCast(base + tls_offs))).* = @intFromPtr(arr);
     {
         lock.lock();
         defer lock.unlock();
         thread_counters.append(gpa, arr) catch fail("out of memory", .{});
+        thread_infos.append(gpa, info) catch fail("out of memory", .{});
     }
+    @as(*usize, @ptrCast(@alignCast(base + tls_offs + tls_thread_info))).* = @intFromPtr(info);
     // itimers are shared by a thread group; only the first thread installs it
     if (c.dr_get_itimer(c.ITIMER_PROF) == 0) {
         if (c.dr_set_itimer(c.ITIMER_PROF, session.sample_period_ms, onSample) == 0) {
@@ -600,7 +682,7 @@ fn eventEndTrace(drcontext: ?*anyopaque, tag: ?*anyopaque, next_tag: ?*anyopaque
     return if (m.findFunc(a) == m.findFunc(b)) c.CUSTOM_TRACE_DR_DECIDES else c.CUSTOM_TRACE_END_NOW;
 }
 
-fn attributeSample(s: Ring.Slot) void {
+fn attributeSample(s: *const Ring.Slot) void {
     // The block the sample landed in (its fragment tag): translating the
     // exact code cache pc (dr_app_pc_from_cache_pc) from the client thread
     // races with app threads and crashes them.
@@ -617,6 +699,70 @@ fn attributeSample(s: Ring.Slot) void {
     if (m.findRow(pc)) |row| {
         _ = session.addLineSamples(publishModuleFile(m, row.file), row.line, 1);
     }
+
+    // the call stack, as functions, inlined ones included
+    var frames: [shm.max_depth]u32 = undefined;
+    var n: usize = 0;
+    var truncated = s.truncated;
+    for (0..s.n_frames + 1) |i| {
+        // a return address is just after its call: look up the call itself
+        const a = if (i == 0) pc else s.frames[i - 1] - 1;
+        if (!appendFrames(a, &frames, &n)) {
+            truncated = true;
+            break;
+        }
+    }
+    if (n > 0) addStack(frames[0..n], truncated);
+}
+
+/// Append the functions at `pc`, innermost (inlined) first. Returns false if
+/// `frames` is full.
+fn appendFrames(pc: u64, frames: *[shm.max_depth]u32, n: *usize) bool {
+    const m = loadModule(pc) orelse return true;
+    const real = m.findFunc(pc);
+    if (real != &m.unknown) {
+        var node = m.inlineAt(pc);
+        while (node) |nd| {
+            if (n.* == frames.len) return false;
+            const sym = inlineSym(m, real, m.inl.nodes[nd].name) orelse break;
+            const f = publishFunc(m, sym);
+            if (f != none) {
+                frames[n.*] = f;
+                n.* += 1;
+            }
+            const parent = m.inl.nodes[nd].parent;
+            node = if (parent == dwarf.none) null else parent;
+        }
+    }
+    if (n.* == frames.len) return false;
+    const f = publishFunc(m, real);
+    if (f != none) {
+        frames[n.*] = f;
+        n.* += 1;
+    }
+    return true;
+}
+
+/// frames (as bytes, owned) → index in session.stacks; under `lock`
+var stack_index: std.StringHashMapUnmanaged(u32) = .empty;
+
+fn addStack(frames: []const u32, truncated: bool) void {
+    const key = std.mem.sliceAsBytes(frames);
+    if (stack_index.get(key)) |i| {
+        Session.add(&session.stacks[i].samples, 1);
+        return;
+    }
+    const i = session.n_stacks;
+    if (i >= shm.max_stacks) return;
+    const owned = gpa.dupe(u8, key) catch return;
+    stack_index.put(gpa, owned, i) catch {
+        gpa.free(owned);
+        return;
+    };
+    const st = &session.stacks[i];
+    st.* = .{ .samples = 1, .depth = @intCast(frames.len), .truncated = @intFromBool(truncated), .frames = undefined };
+    @memcpy(st.frames[0..frames.len], frames);
+    Session.store(&session.n_stacks, i + 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -780,11 +926,13 @@ const BbRec = struct {
 
 const max_counters = 1 << 16;
 const counters_size = max_counters * @sizeOf(u64);
-/// raw TLS slots: the current thread's counter array, then scratch space
-/// for the flush check (see insertFlushCheck)
+/// raw TLS slots: the current thread's counter array, scratch space
+/// for the flush check (see insertFlushCheck), and its ThreadInfo
 var tls_seg: c.reg_id_t = 0;
 var tls_offs: c.uint = 0;
 const tls_scratch = @sizeOf(usize);
+const tls_thread_info = 2 * @sizeOf(usize);
+const n_tls_slots = 3;
 /// counter arrays of live threads (under `lock`)
 var thread_counters: std.ArrayList([*]u64) = .empty;
 /// sums from threads that have exited (under `lock`)
@@ -808,12 +956,22 @@ fn counterTotal(slot: u32) u64 {
 fn eventThreadExit(drcontext: ?*anyopaque) callconv(.c) void {
     _ = drcontext;
     const base: [*]u8 = @ptrCast(c.dr_get_dr_segment_base(tls_seg) orelse return);
+    lock.lock();
+    defer lock.unlock();
+    const info_slot: *usize = @ptrCast(@alignCast(base + tls_offs + tls_thread_info));
+    if (info_slot.* != 0) {
+        const info: *ThreadInfo = @ptrFromInt(info_slot.*);
+        info_slot.* = 0; // (a sample on this thread now finds no info)
+        for (thread_infos.items, 0..) |t, i| if (t == info) {
+            _ = thread_infos.swapRemove(i);
+            break;
+        };
+        gpa.destroy(info);
+    }
     const slot: *usize = @ptrCast(@alignCast(base + tls_offs));
     if (slot.* == 0) return;
     const arr: [*]u64 = @ptrFromInt(slot.*);
     slot.* = 0;
-    lock.lock();
-    defer lock.unlock();
     for (0..n_counters) |i| retired_counters[i] += arr[i];
     for (thread_counters.items, 0..) |a, i| if (a == arr) {
         _ = thread_counters.swapRemove(i);
@@ -1140,10 +1298,11 @@ fn clientThread(_: ?*anyopaque) callconv(.c) void {
     while (@atomicLoad(u32, &exiting, .acquire) == 0) {
         var n: usize = 0;
         while (ring.pop(&dropped)) |s| : (n += 1) {
-            attributeSample(s);
+            attributeSample(&s);
             if (n > 50_000) break; // keep servicing focus requests under load
         }
         Session.store(&session.dropped_samples, dropped);
+        resolveStackTops();
         pollFocusRequests();
         {
             lock.lock();
@@ -1169,7 +1328,7 @@ fn eventExit() callconv(.c) void {
     while (@atomicLoad(u32, &parked, .acquire) == 0 and waited < 5000) : (waited += 5) c.dr_sleep(5);
     // last few samples and counts
     var dropped: u64 = 0;
-    while (ring.pop(&dropped)) |s| attributeSample(s);
+    while (ring.pop(&dropped)) |s| attributeSample(&s);
     {
         lock.lock();
         defer lock.unlock();
@@ -1211,6 +1370,9 @@ fn freeAll() void {
         gpa.destroy(s.*);
     }
     inline_syms.deinit(gpa);
+    var skeys = stack_index.keyIterator();
+    while (skeys.next()) |k| gpa.free(k.*);
+    stack_index.deinit(gpa);
     var keys = file_index.keyIterator();
     while (keys.next()) |k| gpa.free(k.*);
     file_index.deinit(gpa);
@@ -1223,8 +1385,10 @@ fn freeAll() void {
     func_bbs.deinit(gpa);
     for (thread_counters.items) |arr| _ = c.dr_raw_mem_free(arr, counters_size);
     thread_counters.deinit(gpa);
+    for (thread_infos.items) |t| gpa.destroy(t);
+    thread_infos.deinit(gpa);
     _ = c.dr_raw_mem_free(retired_counters, counters_size);
-    _ = c.dr_raw_tls_cfree(tls_offs, 2);
+    _ = c.dr_raw_tls_cfree(tls_offs, n_tls_slots);
     c.dr_mutex_destroy(lock.m);
 }
 
@@ -1256,7 +1420,7 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     drreg_ops.num_spill_slots = 2;
     if (c.drmgr_init() == 0) fail("drmgr_init failed", .{});
     if (c.drreg_init(&drreg_ops) != c.DRREG_SUCCESS) fail("drreg_init failed", .{});
-    if (c.dr_raw_tls_calloc(&tls_seg, &tls_offs, 2, 0) == 0) fail("couldn't allocate a TLS slot", .{});
+    if (c.dr_raw_tls_calloc(&tls_seg, &tls_offs, n_tls_slots, 0) == 0) fail("couldn't allocate a TLS slot", .{});
     retired_counters = allocCounters();
     if (c.drx_init() == 0) fail("drx_init failed", .{});
     if (c.drsym_init(0) != c.DRSYM_SUCCESS) fail("drsym_init failed", .{});
