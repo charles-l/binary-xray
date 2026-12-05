@@ -140,6 +140,8 @@ const Model = struct {
     line_samples: std.ArrayList(u64) = .empty,
     insn_exec: std.ArrayList(u64) = .empty,
     insn_rates: view.Rates = .{},
+    branches: std.ArrayList(view.BranchStat) = .empty,
+    loops: std.ArrayList(view.Loop) = .empty,
     lines_for: ?u32 = null,
 
     /// `alpha`: weight of this interval in the smoothed rates; null = ~1.5s smoothing
@@ -190,6 +192,8 @@ const Model = struct {
             try m.exec_rates.update(gpa, m.exec.items, dt, alpha);
             try view.insnExecCounts(gpa, m.s, f, &m.insn_exec);
             try m.insn_rates.update(gpa, m.insn_exec.items, dt, alpha);
+            try view.branchStats(gpa, m.s, f, m.insn_exec.items, &m.branches);
+            try view.loops(gpa, m.s, f, m.insn_exec.items, m.branches.items, &m.loops);
         } else {
             m.lines_for = null;
         }
@@ -253,6 +257,59 @@ fn fmtCount(buf: []u8, n: f64) []const u8 {
     if (n >= 1e6) return std.fmt.bufPrint(buf, "{d:.1}M", .{n / 1e6}) catch buf;
     if (n >= 1e4) return std.fmt.bufPrint(buf, "{d:.1}k", .{n / 1e3}) catch buf;
     return std.fmt.bufPrint(buf, "{d:.0}", .{n}) catch buf;
+}
+
+// ---------------------------------------------------------------------------
+// notes on loops and branches (focused function)
+
+/// "loop 8000×/entry", "taken 33%" for instruction `k` of the focused code.
+fn insnNote(buf: []u8, m: *const Model, k: usize) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    for (m.loops.items) |l| if (l.header == k) {
+        w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
+    };
+    for (m.branches.items) |b| if (b.insn == k and b.runs > 0) {
+        w.print("taken {d:.1}%", .{100 * b.takenFraction()}) catch {};
+    };
+    return std.mem.trimEnd(u8, w.buffered(), " ");
+}
+
+/// The same for source line `line` of `file`: its loops, and its conditional
+/// branches' taken shares (the compiler may have flipped their sense: see `d`).
+fn lineNote(buf: []u8, m: *const Model, insns: []const shm.Insn, file: u32, line: u32) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    for (m.loops.items) |l| {
+        const h = insns[loopLineInsn(insns, l.header)];
+        if (h.file == file and h.line == line) w.print("loop {s}×/entry  ", .{fmtIters(l.iterationsPerEntry())}) catch {};
+    }
+    var n: usize = 0;
+    for (m.branches.items) |b| {
+        const i = insns[b.insn];
+        if (i.file != file or i.line != line or b.runs == 0) continue;
+        w.print("{s}{d:.0}%", .{ if (n == 0) "branch taken " else "/", 100 * b.takenFraction() }) catch {};
+        n += 1;
+    }
+    return std.mem.trimEnd(u8, w.buffered(), " ");
+}
+
+/// The instruction whose source line a loop is shown on: its header, or if
+/// that has no line (compiler-made code, common in rotated loops) the nearest
+/// one before it that has, typically the loop statement's setup.
+fn loopLineInsn(insns: []const shm.Insn, header: usize) usize {
+    var k = header;
+    while (true) {
+        if (insns[k].line != 0) return k;
+        if (k == 0) return header;
+        k -= 1;
+    }
+}
+
+fn fmtIters(x: f64) []const u8 {
+    const S = struct {
+        threadlocal var buf: [16]u8 = undefined;
+    };
+    if (x >= 100) return std.fmt.bufPrint(&S.buf, "{d:.0}", .{x}) catch "";
+    return std.fmt.bufPrint(&S.buf, "{d:.1}", .{x}) catch "";
 }
 
 // ---------------------------------------------------------------------------
@@ -367,8 +424,12 @@ fn dump(gpa: Allocator, io: std.Io, s: *Session, a: Args) !void {
             const line = f.first_line + @as(u32, @intCast(k));
             try out.print(gpa, "{d:>6} {d:>10.0} {d:>12} {d:>8}  ", .{ line, m.exec_rates.rate.items[k], n, m.line_samples.items[k] });
             if (src) |sr| _ = try appendClipped(&out, gpa, sr.line(line), 100);
+            var nb: [128]u8 = undefined;
+            const note = lineNote(&nb, &m, s.funcInsns(view.blockOwner(s, fi)), f.file, line);
+            if (note.len > 0) try out.print(gpa, "   [{s}]", .{note});
             try out.append(gpa, '\n');
         }
+        try dumpCalls(gpa, s, &m, fi, &out);
         if (a.disasm) try dumpDisasm(gpa, io, s, &m, fi, &out);
         s.requestFocus(null);
     }
@@ -403,6 +464,34 @@ fn dumpTree(gpa: Allocator, s: *const Session, m: *const Model, name: []const u8
     }
 }
 
+/// The focused code's call sites, by how often they ran.
+fn dumpCalls(gpa: Allocator, s: *const Session, m: *const Model, fi: u32, out: *std.ArrayList(u8)) !void {
+    const owner = view.blockOwner(s, fi);
+    const insns = s.funcInsns(owner);
+    var calls: std.ArrayList(usize) = .empty;
+    for (insns, 0..) |insn, k| {
+        if ((insn.kind == .call or insn.kind == .indirect_call) and k < m.insn_exec.items.len and m.insn_exec.items[k] > 0) try calls.append(gpa, k);
+    }
+    if (calls.items.len == 0) return;
+    std.mem.sort(usize, calls.items, m, struct {
+        fn gt(mm: *const Model, a: usize, b: usize) bool {
+            return mm.insn_exec.items[a] > mm.insn_exec.items[b];
+        }
+    }.gt);
+    try out.print(gpa, "\ncall sites in {s}:\n{s:>7} {s:>10} {s:>12}  {s}\n", .{ s.funcName(owner), "OFFSET", "CALLS/s", "CALLS", "CALL" });
+    for (calls.items[0..@min(calls.items.len, 15)]) |k| {
+        var off: [24]u8 = undefined;
+        try out.print(gpa, "{s:>7} {d:>10.0} {d:>12}  {s}   ({s}:{d})\n", .{
+            std.fmt.bufPrint(&off, "+{x:0>4}", .{insns[k].addr - s.funcs[owner].start}) catch "",
+            if (k < m.insn_rates.rate.items.len) m.insn_rates.rate.items[k] else 0,
+            m.insn_exec.items[k],
+            shm.cstr(&insns[k].text),
+            std.fs.path.basename(s.filePath(insns[k].file)),
+            insns[k].line,
+        });
+    }
+}
+
 fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi: u32, out: *std.ArrayList(u8)) !void {
     const owner = view.blockOwner(s, fi);
     const insns = s.funcInsns(owner);
@@ -429,6 +518,9 @@ fn dumpDisasm(gpa: Allocator, io: std.Io, s: *const Session, m: *const Model, fi
             try out.appendSlice(gpa, insnCols(&buf, start, &insns[k], rate, execs, s.pcSamples(insns[k].addr)));
             try out.appendSlice(gpa, "    ");
             _ = try appendClipped(out, gpa, shm.cstr(&insns[k].text), 100);
+            var nb: [128]u8 = undefined;
+            const note = insnNote(&nb, m, k);
+            if (note.len > 0) try out.print(gpa, "   [{s}]", .{note});
             try out.append(gpa, '\n');
         },
     };
@@ -791,7 +883,14 @@ const Ui = struct {
                         try out.appendSlice(gpa, "\x1b[39m  ");
                         used += 14;
                     }
-                    _ = try appendClipped(out, gpa, shm.cstr(&insns[k].text), w -| used);
+                    used += try appendClipped(out, gpa, shm.cstr(&insns[k].text), w -| used);
+                    var nb: [128]u8 = undefined;
+                    const note = insnNote(&nb, m, k);
+                    if (note.len > 0) {
+                        try out.appendSlice(gpa, "\x1b[0;33m");
+                        used += try appendClipped(out, gpa, "   ", w -| used);
+                        _ = try appendClipped(out, gpa, note, w -| used);
+                    }
                 },
             }
             try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
@@ -865,7 +964,16 @@ const Ui = struct {
                 try out.appendSlice(gpa, "\x1b[39m  ");
                 used += 14;
             }
-            if (ui.src) |sr| _ = try appendClipped(out, gpa, sr.line(line_no), w -| used);
+            if (ui.src) |sr| used += try appendClipped(out, gpa, sr.line(line_no), w -| used);
+            if (in_func and execs > 0) {
+                var nb: [128]u8 = undefined;
+                const note = lineNote(&nb, m, s.funcInsns(view.blockOwner(s, fi)), f.file, line_no);
+                if (note.len > 0) {
+                    try out.appendSlice(gpa, "\x1b[0;33m");
+                    used += try appendClipped(out, gpa, "   ", w -| used);
+                    _ = try appendClipped(out, gpa, note, w -| used);
+                }
+            }
             try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
         }
     }

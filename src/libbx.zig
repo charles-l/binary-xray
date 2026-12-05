@@ -22,6 +22,7 @@ const std = @import("std");
 const c = @import("dr");
 const shm = @import("shm");
 const dwarf = @import("dwarf");
+const cfg = @import("cfg");
 
 const assert = std.debug.assert;
 const Session = shm.Session;
@@ -927,12 +928,15 @@ const BbRec = struct {
 const max_counters = 1 << 16;
 const counters_size = max_counters * @sizeOf(u64);
 /// raw TLS slots: the current thread's counter array, scratch space
-/// for the flush check (see insertFlushCheck), and its ThreadInfo
+/// for the flush check (see insertFlushCheck), its ThreadInfo, and scratch
+/// space for branch counters (see insertTakenCounter)
 var tls_seg: c.reg_id_t = 0;
 var tls_offs: c.uint = 0;
 const tls_scratch = @sizeOf(usize);
 const tls_thread_info = 2 * @sizeOf(usize);
-const n_tls_slots = 3;
+const tls_branch_a = 3 * @sizeOf(usize);
+const tls_branch_b = 4 * @sizeOf(usize);
+const n_tls_slots = 5;
 /// counter arrays of live threads (under `lock`)
 var thread_counters: std.ArrayList([*]u64) = .empty;
 /// sums from threads that have exited (under `lock`)
@@ -983,6 +987,8 @@ fn eventThreadExit(drcontext: ?*anyopaque) callconv(.c) void {
 /// How a block was instrumented when built; see eventAppInstruction.
 const Decision = struct {
     counted: bool = false,
+    /// whether its closing conditional branch gets a counter (see cfg.zig)
+    count_branch: bool = false,
     func_start: u64 = 0,
 };
 /// (block start << 1 | for_trace) → how it was last built
@@ -1010,6 +1016,11 @@ fn setFocus(func: ?u32, flush: bool) void {
             if (p.sym != &p.mod.unknown) {
                 focus = .{ .func = f, .mod = p.mod, .sym = p.sym };
                 if (flush) wantFlush(p.sym.start, p.sym.end);
+                const owner = if (p.sym.real) |r| publishFunc(p.mod, r) else f;
+                if (owner != none) {
+                    publishInsns(p.mod, p.sym.real orelse p.sym, owner);
+                    planBranches(owner);
+                }
                 log("bx: counting {s} exactly\n", .{p.sym.name});
             }
         }
@@ -1020,19 +1031,28 @@ fn setFocus(func: ?u32, flush: bool) void {
 
 /// Publish the focused function's new blocks and copy out its counters.
 /// Caller holds `lock`.
-fn syncFocus(client_thread: bool) void {
+fn syncFocus() void {
     const f = focus orelse return;
-    if (client_thread) { // (the disassembler needs the client thread's drcontext)
-        const owner = if (f.sym.real) |r| publishFunc(f.mod, r) else f.func;
-        if (owner != none) publishInsns(f.mod, f.sym.real orelse f.sym, owner);
-    }
-    const list = func_bbs.get(f.sym.start) orelse return;
-    for (list.items) |rec| {
+    const owner = if (f.sym.real) |r| publishFunc(f.mod, r) else f.func;
+    if (owner == none) return;
+    // (the disassembler needs the client thread's drcontext)
+
+    if (func_bbs.get(f.sym.start)) |list| for (list.items) |rec| {
         if (rec.published == none) publishBb(f, rec);
         if (rec.published != none) {
             Session.store(&session.bb_counts[rec.published], counterTotal(rec.counter));
         }
-    }
+    };
+    if (func_brs.get(f.sym.start)) |list| for (list.items) |rec| {
+        if (rec.published == none) {
+            const i = session.n_branches;
+            if (i >= shm.max_branches) continue;
+            session.branches[i] = .{ .addr = rec.addr, .func = owner };
+            rec.published = i;
+            Session.store(&session.n_branches, i + 1);
+        }
+        Session.store(&session.branch_taken[rec.published], counterTotal(rec.counter));
+    };
 }
 
 /// Map a block to the source lines whose statements *start* in it (line-table
@@ -1115,12 +1135,37 @@ fn pltTarget(dc: ?*anyopaque, stub: u64) ?*FuncSym {
     return if (f == &m.unknown or f.start != slot) null else f;
 }
 
+/// DynamoRIO's GLOBAL_DCONTEXT, for decoding with no thread's context
+const global_dcontext: *anyopaque = @ptrFromInt(std.math.maxInt(usize));
+
+/// Addresses of the focused code's conditional branches whose outcomes can't
+/// be derived from block counts, so get a counter (see cfg.zig). Under `lock`.
+var counted_branches: std.AutoHashMapUnmanaged(u64, void) = .empty;
+
+/// Decide which of the (out-of-line) function `fidx`'s branches to count.
+/// Caller holds `lock`.
+fn planBranches(fidx: u32) void {
+    counted_branches.clearRetainingCapacity();
+    const insns = session.funcInsns(fidx);
+    const g = cfg.Cfg.init(gpa, insns) catch return;
+    defer g.deinit(gpa);
+    var n: usize = 0;
+    for (insns, 0..) |insn, k| {
+        if (insn.kind != .cbr) continue;
+        if (g.derive(insns, k) != .counter) continue;
+        counted_branches.put(gpa, insn.addr, {}) catch {};
+        n += 1;
+    }
+    log("bx: {} of its conditional branches need counters\n", .{n});
+}
+
 /// Publish the disassembly of the out-of-line function `sym` (shared index
 /// `fidx`), once. Caller holds `lock`; client thread only.
 fn publishInsns(m: *ModInfo, sym: *FuncSym, fidx: u32) void {
     const f = &session.funcs[fidx];
     if (Session.load(&f.insn_count) != 0) return;
-    const dc = c.dr_get_current_drcontext();
+    // (setFocus runs on the client thread, or at startup before there are threads)
+    const dc = c.dr_get_current_drcontext() orelse global_dcontext;
     const instr = c.instr_create(dc) orelse return;
     defer c.instr_destroy(dc, instr);
 
@@ -1138,12 +1183,30 @@ fn publishInsns(m: *ModInfo, sym: *FuncSym, fidx: u32) void {
 
         // name direct call and jump targets
         c.instr_reset(dc, instr);
-        if (c.decode(dc, @ptrFromInt(pc), instr) != null and
-            (c.instr_is_call_direct(instr) != 0 or c.instr_is_ubr(instr) != 0 or c.instr_is_cbr(instr) != 0))
-        {
+        var kind: shm.InsnKind = .other;
+        var direct_target: u64 = 0;
+        const decoded = c.decode(dc, @ptrFromInt(pc), instr) != null;
+        if (decoded) {
+            kind = if (c.instr_is_cbr(instr) != 0)
+                .cbr
+            else if (c.instr_is_ubr(instr) != 0)
+                .jmp
+            else if (c.instr_is_call_direct(instr) != 0)
+                .call
+            else if (c.instr_is_return(instr) != 0)
+                .ret
+            else if (c.instr_is_call_indirect(instr) != 0)
+                .indirect_call
+            else if (c.instr_is_mbr(instr) != 0)
+                .indirect_jmp
+            else
+                .other;
+        }
+        if (decoded and (kind == .call or kind == .jmp or kind == .cbr)) {
             const target = c.instr_get_target(instr);
             if (c.opnd_is_pc(target) != 0) {
                 const t: u64 = @intFromPtr(c.opnd_get_pc(target));
+                direct_target = t;
                 var name_buf: [shm.insn_text_len]u8 = undefined;
                 const name = if (t >= sym.start and t < sym.end)
                     std.fmt.bufPrint(&name_buf, " <+0x{x}>", .{t - sym.start}) catch ""
@@ -1164,7 +1227,7 @@ fn publishInsns(m: *ModInfo, sym: *FuncSym, fidx: u32) void {
         }
 
         const insn = &session.insns[first + n];
-        insn.* = .{ .addr = pc, .file = none, .line = 0, .len = @intCast(@intFromPtr(next) - pc), .text = @splat(0) };
+        insn.* = .{ .addr = pc, .target = direct_target, .file = none, .line = 0, .len = @intCast(@intFromPtr(next) - pc), .kind = kind, .text = @splat(0) };
         shm.setCstr(&insn.text, text[start..len]);
         if (m.findRow(pc)) |row| {
             insn.file = publishModuleFile(m, row.file);
@@ -1209,10 +1272,63 @@ fn pollFocusRequests() void {
         last_request = req;
         setFocus(if (req == 0) null else req - 1, true);
     }
-    syncFocus(true);
+    syncFocus();
 }
 
 // ---- instrumentation ----
+
+/// What a block gets, decided by eventAnalysis and handed to
+/// eventAppInstruction through drmgr's user data (as an integer).
+const Plan = packed struct(u64) {
+    counted: bool = false,
+    /// counter slot of the block
+    bb_slot: u31 = 0,
+    /// counter slot + 1 of its closing conditional branch's taken count, or 0
+    branch_slot: u32 = 0,
+};
+
+fn eventAnalysis(drcontext: ?*anyopaque, tag: ?*anyopaque, bb: ?*c.instrlist_t, for_trace: u8, translating: u8, user_data: [*c]?*anyopaque) callconv(.c) c.dr_emit_flags_t {
+    const start: u64 = @intFromPtr(tag);
+    var plan: Plan = .{};
+    {
+        lock.lock();
+        defer lock.unlock();
+        // DynamoRIO rebuilds a block to translate a thread's state (e.g. while
+        // flushing) and the rebuilt code must match what's in the code cache,
+        // even if the focus changed since: replay the decision made back then.
+        var decision: Decision = .{};
+        const key = (start << 1) | @intFromBool(for_trace != 0);
+        if (translating != 0 and decisions.get(key) != null) {
+            decision = decisions.get(key).?;
+        } else {
+            if (focus) |f| decision.counted = start >= f.sym.start and start < f.sym.end;
+            if (decision.counted) {
+                decision.func_start = focus.?.sym.start;
+                const last = c.instrlist_last_app(bb);
+                decision.count_branch = last != null and countableBranch(last) and
+                    counted_branches.contains(@intFromPtr(c.instr_get_app_pc(last)));
+            }
+            decisions.put(gpa, key, decision) catch {};
+        }
+        if (decision.counted) {
+            if (bbCounter(drcontext, bb, start, decision.func_start)) |slot| {
+                plan = .{ .counted = true, .bb_slot = @intCast(slot) };
+                if (decision.count_branch) {
+                    const last = c.instrlist_last_app(bb);
+                    if (branchCounter(@intFromPtr(c.instr_get_app_pc(last)), decision.func_start)) |bs| plan.branch_slot = bs + 1;
+                }
+            }
+        }
+    }
+    user_data.* = @ptrFromInt(@as(u64, @bitCast(plan)));
+    return c.DR_EMIT_DEFAULT;
+}
+
+/// A jcc (not jecxz/loop, which test rcx, not flags).
+fn countableBranch(instr: ?*c.instr_t) bool {
+    const op = c.instr_get_opcode(instr);
+    return (op >= c.OP_jo and op <= c.OP_jnle) or (op >= c.OP_jo_short and op <= c.OP_jnle_short);
+}
 
 fn eventAppInstruction(
     drcontext: ?*anyopaque,
@@ -1223,29 +1339,9 @@ fn eventAppInstruction(
     translating: u8,
     user_data: ?*anyopaque,
 ) callconv(.c) c.dr_emit_flags_t {
-    _ = user_data;
-    if (c.drmgr_is_first_instr(drcontext, inst) == 0) return c.DR_EMIT_DEFAULT;
-
-    const start: u64 = @intFromPtr(tag);
-    var decision: Decision = .{};
-    var counter: ?u32 = null;
-    {
-        lock.lock();
-        defer lock.unlock();
-        // DynamoRIO rebuilds a block to translate a thread's state (e.g. while
-        // flushing) and the rebuilt code must match what's in the code cache,
-        // even if the focus changed since: replay the decision made back then.
-        const key = (start << 1) | @intFromBool(for_trace != 0);
-        if (translating != 0 and decisions.get(key) != null) {
-            decision = decisions.get(key).?;
-        } else {
-            if (focus) |f| decision.counted = start >= f.sym.start and start < f.sym.end;
-            if (decision.counted) decision.func_start = focus.?.sym.start;
-            decisions.put(gpa, key, decision) catch {};
-        }
-        if (decision.counted) counter = bbCounter(drcontext, bb, start, decision.func_start);
-    }
-    const slot = counter orelse return c.DR_EMIT_DEFAULT;
+    _ = .{ tag, for_trace, translating };
+    const plan: Plan = @bitCast(@as(u64, @intFromPtr(user_data)));
+    if (!plan.counted) return c.DR_EMIT_DEFAULT;
 
     // Instrumented blocks keep their translation tables (DR_EMIT_STORE_TRANSLATIONS
     // below and in eventTrace), so relocating a thread, e.g. while flushing,
@@ -1253,19 +1349,88 @@ fn eventAppInstruction(
     // inside traces). Our inserted code has no translation, which makes
     // DynamoRIO treat it as not-a-safe-spot and wait for the thread to leave it.
 
-    // `add qword [<this thread's counters> + 8*slot], 1`
-    var reg: c.reg_id_t = 0;
-    if (c.drreg_reserve_aflags(drcontext, bb, inst) != c.DRREG_SUCCESS or
-        c.drreg_reserve_register(drcontext, bb, inst, null, &reg) != c.DRREG_SUCCESS)
-    {
-        fail("couldn't reserve registers to instrument block at 0x{x}", .{start});
+    if (c.drmgr_is_first_instr(drcontext, inst) != 0) {
+        if (plan.branch_slot != 0) {
+            // keep drreg out of blocks with a branch counter (see insertTakenCounter)
+            insertSavedRegs(drcontext, bb, inst, .save);
+            insertIncrement(drcontext, bb, inst, plan.bb_slot);
+            insertSavedRegs(drcontext, bb, inst, .restore);
+        } else {
+            // `add qword [<this thread's counters> + 8*slot], 1`
+            var reg: c.reg_id_t = 0;
+            if (c.drreg_reserve_aflags(drcontext, bb, inst) != c.DRREG_SUCCESS or
+                c.drreg_reserve_register(drcontext, bb, inst, null, &reg) != c.DRREG_SUCCESS)
+            {
+                fail("couldn't reserve registers to instrument block at 0x{x}", .{@intFromPtr(tag)});
+            }
+            c.dr_insert_read_raw_tls(drcontext, bb, inst, tls_seg, tls_offs, reg);
+            const mem = c.opnd_create_base_disp(reg, c.DR_REG_NULL, 0, @intCast(@as(u64, plan.bb_slot) * 8), c.OPSZ_8);
+            c.instrlist_meta_preinsert(bb, inst, c.instr_create_1dst_2src(drcontext, c.OP_add, mem, c.opnd_create_immed_int(1, c.OPSZ_1), mem));
+            _ = c.drreg_unreserve_register(drcontext, bb, inst, reg);
+            _ = c.drreg_unreserve_aflags(drcontext, bb, inst);
+        }
     }
-    c.dr_insert_read_raw_tls(drcontext, bb, inst, tls_seg, tls_offs, reg);
-    const mem = c.opnd_create_base_disp(reg, c.DR_REG_NULL, 0, @intCast(@as(u64, slot) * 8), c.OPSZ_8);
-    c.instrlist_meta_preinsert(bb, inst, c.instr_create_1dst_2src(drcontext, c.OP_add, mem, c.opnd_create_immed_int(1, c.OPSZ_1), mem));
-    _ = c.drreg_unreserve_register(drcontext, bb, inst, reg);
-    _ = c.drreg_unreserve_aflags(drcontext, bb, inst);
+
+    if (plan.branch_slot != 0 and inst == c.instrlist_last_app(bb)) insertTakenCounter(drcontext, bb, inst, plan.branch_slot - 1);
     return c.DR_EMIT_STORE_TRANSLATIONS;
+}
+
+/// Count how often the jcc `where` is taken: a meta copy of it jumps to a
+/// flags-free increment (load, lea +1, store), so it sees the same flags as
+/// the app's jcc and leaves them alone. (In a trace DynamoRIO may invert the
+/// app's jcc afterwards; the copy keeps counting the original direction.)
+///
+/// Blocks with a branch counter don't use drreg at all (their block counter
+/// is the same flags-free increment): drreg restores registers and flags
+/// lazily and assumes linear control flow, and the jump around the increment
+/// broke that (an app register kept a counter pointer, and a loop ran
+/// forever). The two registers used are saved and restored by hand instead,
+/// in TLS slots of our own, so every register and the flags are left exactly
+/// as they were.
+///
+///       mov [tls a], r10; mov [tls b], r11
+///       jcc taken
+///       jmp done
+///   taken:
+///       r10 = this thread's counters
+///       mov r11, [r10 + 8*slot]; lea r11, [r11 + 1]; mov [r10 + 8*slot], r11
+///   done:
+///       mov r10, [tls a]; mov r11, [tls b]
+///       jcc <app target>
+fn insertTakenCounter(dc: ?*anyopaque, bb: ?*c.instrlist_t, where: ?*c.instr_t, slot: u32) void {
+    var op = c.instr_get_opcode(where);
+    if (op >= c.OP_jo_short and op <= c.OP_jnle_short) op = op - c.OP_jo_short + c.OP_jo;
+    const taken = c.instr_create_0dst_0src(dc, c.OP_LABEL);
+    const done = c.instr_create_0dst_0src(dc, c.OP_LABEL);
+    insertSavedRegs(dc, bb, where, .save);
+    c.instrlist_meta_preinsert(bb, where, c.instr_create_0dst_1src(dc, op, c.opnd_create_instr(taken)));
+    c.instrlist_meta_preinsert(bb, where, c.instr_create_0dst_1src(dc, c.OP_jmp, c.opnd_create_instr(done)));
+    c.instrlist_meta_preinsert(bb, where, taken);
+    insertIncrement(dc, bb, where, slot);
+    c.instrlist_meta_preinsert(bb, where, done);
+    insertSavedRegs(dc, bb, where, .restore);
+}
+
+/// Save or restore r10 and r11 in our own TLS slots.
+fn insertSavedRegs(dc: ?*anyopaque, bb: ?*c.instrlist_t, where: ?*c.instr_t, what: enum { save, restore }) void {
+    for ([_]c.reg_id_t{ c.DR_REG_R10, c.DR_REG_R11 }, [_]c.uint{ tls_branch_a, tls_branch_b }) |reg, offs| {
+        const slot = c.opnd_create_far_base_disp(tls_seg, c.DR_REG_NULL, c.DR_REG_NULL, 0, @intCast(tls_offs + offs), c.OPSZ_8);
+        const r = c.opnd_create_reg(reg);
+        c.instrlist_meta_preinsert(bb, where, switch (what) {
+            .save => c.instr_create_1dst_1src(dc, c.OP_mov_st, slot, r),
+            .restore => c.instr_create_1dst_1src(dc, c.OP_mov_ld, r, slot),
+        });
+    }
+}
+
+/// counters[slot] += 1, without touching the flags; clobbers r10 and r11.
+fn insertIncrement(dc: ?*anyopaque, bb: ?*c.instrlist_t, where: ?*c.instr_t, slot: u32) void {
+    const r11 = c.opnd_create_reg(c.DR_REG_R11);
+    const mem = c.opnd_create_base_disp(c.DR_REG_R10, c.DR_REG_NULL, 0, @intCast(@as(u64, slot) * 8), c.OPSZ_8);
+    c.dr_insert_read_raw_tls(dc, bb, where, tls_seg, tls_offs, c.DR_REG_R10);
+    c.instrlist_meta_preinsert(bb, where, c.instr_create_1dst_1src(dc, c.OP_mov_ld, r11, mem));
+    c.instrlist_meta_preinsert(bb, where, c.instr_create_1dst_1src(dc, c.OP_lea, r11, c.opnd_create_base_disp(c.DR_REG_R11, c.DR_REG_NULL, 0, 1, c.OPSZ_lea)));
+    c.instrlist_meta_preinsert(bb, where, c.instr_create_1dst_1src(dc, c.OP_mov_st, mem, r11));
 }
 
 /// The counter slot for the block at `start` in the function at `func_start`.
@@ -1280,6 +1445,31 @@ fn bbCounter(drcontext: ?*anyopaque, bb: ?*c.instrlist_t, start: u64, func_start
     rec.* = .{ .start = start, .end = end, .counter = n_counters };
     bb_recs.put(gpa, start, rec) catch return null;
     const gop = func_bbs.getOrPut(gpa, func_start) catch return null;
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    gop.value_ptr.append(gpa, rec) catch return null;
+    n_counters += 1;
+    return rec.counter;
+}
+
+/// A conditional branch of a focused function.
+const BrRec = struct {
+    addr: u64,
+    counter: u32,
+    published: u32 = none,
+};
+/// branch address → record
+var br_recs: std.AutoHashMapUnmanaged(u64, *BrRec) = .empty;
+/// function start → its branches
+var func_brs: std.AutoHashMapUnmanaged(u64, std.ArrayList(*BrRec)) = .empty;
+
+/// The counter slot for the taken count of the jcc at `addr`. Caller holds `lock`.
+fn branchCounter(addr: u64, func_start: u64) ?u32 {
+    if (br_recs.get(addr)) |rec| return rec.counter;
+    if (n_counters == max_counters) return null;
+    const rec = gpa.create(BrRec) catch return null;
+    rec.* = .{ .addr = addr, .counter = n_counters };
+    br_recs.put(gpa, addr, rec) catch return null;
+    const gop = func_brs.getOrPut(gpa, func_start) catch return null;
     if (!gop.found_existing) gop.value_ptr.* = .empty;
     gop.value_ptr.append(gpa, rec) catch return null;
     n_counters += 1;
@@ -1332,7 +1522,7 @@ fn eventExit() callconv(.c) void {
     {
         lock.lock();
         defer lock.unlock();
-        syncFocus(false);
+        syncFocus();
     }
 
     Session.store(&session.exited, 1);
@@ -1377,9 +1567,16 @@ fn freeAll() void {
     while (keys.next()) |k| gpa.free(k.*);
     file_index.deinit(gpa);
     decisions.deinit(gpa);
+    counted_branches.deinit(gpa);
     var recs = bb_recs.valueIterator();
     while (recs.next()) |r| gpa.destroy(r.*);
     bb_recs.deinit(gpa);
+    var brs = br_recs.valueIterator();
+    while (brs.next()) |r| gpa.destroy(r.*);
+    br_recs.deinit(gpa);
+    var blists = func_brs.valueIterator();
+    while (blists.next()) |l| l.deinit(gpa);
+    func_brs.deinit(gpa);
     var lists = func_bbs.valueIterator();
     while (lists.next()) |l| l.deinit(gpa);
     func_bbs.deinit(gpa);
@@ -1454,7 +1651,7 @@ export fn dr_client_main(id: c.client_id_t, argc: c_int, argv: [*c][*c]const u8)
     c.dr_register_trace_event(eventTrace);
     if (c.drmgr_register_thread_init_event(eventThreadInit) == 0) fail("failed to register thread init event", .{});
     if (c.drmgr_register_thread_exit_event(eventThreadExit) == 0) fail("failed to register thread exit event", .{});
-    if (c.drmgr_register_bb_instrumentation_event(null, eventAppInstruction, null) == 0) fail("failed to register bb instrumentation event", .{});
+    if (c.drmgr_register_bb_instrumentation_event(eventAnalysis, eventAppInstruction, null) == 0) fail("failed to register bb instrumentation event", .{});
     if (c.dr_create_client_thread(clientThread, null) == 0) fail("couldn't create the client thread", .{});
 
     log("bx: sampling every {}ms of CPU time; session /dev/shm/bx.{} (view with bxtop)\n", .{ sample_ms, pid });

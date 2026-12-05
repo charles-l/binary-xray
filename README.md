@@ -86,3 +86,8 @@ drrun -c zig-out/lib/libbx.so -- ./hotspots 4 60 &   # 4 threads, 60 seconds
   addresses). Callers are only as good as the frame pointers: build with
   `-fno-omit-frame-pointer` (some distributions' libraries, glibc included, are built
   without), and a sample in a leaf function that sets up no frame skips its caller.
+* **Loops and branches:** in focus mode bxtop notes, per line and per instruction, how
+  many iterations each loop runs per entry and how often each conditional branch is
+  taken. Both come from the exact block counts and the function's control flow graph;
+  the few branches whose outcome the graph can't tell get a counter of their own.
+  `--dump --focus` also lists the hottest call sites.

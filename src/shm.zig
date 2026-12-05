@@ -8,15 +8,15 @@
 //!
 //! Writers:
 //!  * client thread: modules, files, funcs, line_samples, pc_samples, stacks, sample totals, focus_current
-//!  * client thread, as blocks of the focused function get built: bbs, bb_lines
+//!  * client thread, as blocks of the focused function get built: bbs, bb_lines, branches
 //!  * client thread, when a function is first focused: insns
-//!  * client thread, summing per-thread block counters: bb_counts
+//!  * client thread, summing per-thread counters: bb_counts, branch_taken
 //!  * viewers: focus_request, focus_name/focus_name_seq
 const std = @import("std");
 const c = @import("c");
 
 pub const magic: u64 = 0x3279_6172_7862; // "bxray2"
-pub const version: u32 = 6;
+pub const version: u32 = 7;
 
 pub const max_modules = 256;
 pub const max_files = 4096;
@@ -30,6 +30,7 @@ pub const insn_text_len = 80;
 pub const max_stacks = 1 << 15;
 /// frames kept per sampled call stack (innermost first)
 pub const max_depth = 24;
+pub const max_branches = 1 << 16;
 pub const path_len = 256;
 pub const name_len = 120;
 
@@ -106,16 +107,41 @@ pub const Stack = extern struct {
     }
 };
 
+pub const InsnKind = enum(u8) {
+    other = 0,
+    /// conditional branch (to `target`)
+    cbr,
+    /// direct jump (to `target`)
+    jmp,
+    /// direct call (to `target`)
+    call,
+    ret,
+    indirect_jmp,
+    indirect_call,
+};
+
 /// One instruction of a disassembled function.
 pub const Insn = extern struct {
     addr: u64,
+    /// for direct branches and calls; 0 otherwise
+    target: u64 = 0,
     /// source location (index into `files`, or `none`; line 0 if unknown)
     file: u32,
     line: u32,
     len: u8,
-    _pad: [7]u8 = @splat(0),
+    kind: InsnKind = .other,
+    _pad: [6]u8 = @splat(0),
     /// Intel syntax, with call and jump targets named
     text: [insn_text_len]u8,
+};
+
+/// A conditional branch of a focused function, counted exactly: how often
+/// it's taken is in `branch_taken`, how often it runs is its block's count.
+pub const Branch = extern struct {
+    addr: u64,
+    /// the (out-of-line) function it belongs to
+    func: u32,
+    _pad: u32 = 0,
 };
 
 pub const Session = extern struct {
@@ -156,6 +182,7 @@ pub const Session = extern struct {
     n_bb_lines: u32,
     n_insns: u32,
     n_stacks: u32,
+    n_branches: u32,
 
     modules: [max_modules]Module,
     files: [max_files]File,
@@ -169,6 +196,9 @@ pub const Session = extern struct {
     bb_lines: [max_bb_lines]BbLine,
     insns: [max_insns]Insn,
     stacks: [max_stacks]Stack,
+    branches: [max_branches]Branch,
+    /// times each conditional branch was taken (copied out by the client thread)
+    branch_taken: [max_branches]u64 align(64),
 
     // ---- atomic helpers ----
 

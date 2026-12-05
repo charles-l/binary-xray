@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
         const dr_ext_include = b.pathJoin(&.{ dr, "ext/include" });
         const dr_ext_lib = b.pathJoin(&.{ dr, "ext/lib64/release" });
 
+        const client_shm = shmModule(b, client_target, optimize, shm_c);
         const dr_c = translateC(b, "src/c/dr.h", client_target, optimize);
         dr_c.addIncludePath(.{ .cwd_relative = dr_include });
         dr_c.addIncludePath(.{ .cwd_relative = dr_ext_include });
@@ -42,7 +43,8 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .imports = &.{
                 .{ .name = "dr", .module = dr_c.createModule() },
-                .{ .name = "shm", .module = shmModule(b, client_target, optimize, shm_c) },
+                .{ .name = "shm", .module = client_shm },
+                .{ .name = "cfg", .module = cfgModule(b, client_target, optimize, client_shm) },
                 .{ .name = "dwarf", .module = b.createModule(.{ .root_source_file = b.path("src/dwarf.zig"), .target = client_target, .optimize = optimize }) },
             },
         });
@@ -61,11 +63,12 @@ pub fn build(b: *std.Build) void {
 
     // ---- viewers ----
     const viewer_shm = shmModule(b, target, optimize, gui_shm_c);
+    const viewer_cfg = cfgModule(b, target, optimize, viewer_shm);
     const view_mod = b.createModule(.{
         .root_source_file = b.path("src/view.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "shm", .module = viewer_shm }},
+        .imports = &.{ .{ .name = "shm", .module = viewer_shm }, .{ .name = "cfg", .module = viewer_cfg } },
     });
 
     // bxtop: terminal viewer
@@ -129,7 +132,7 @@ pub fn build(b: *std.Build) void {
     // ---- tests ----
     const test_step = b.step("test", "Run unit tests");
     const dwarf_mod = b.createModule(.{ .root_source_file = b.path("src/dwarf.zig"), .target = target, .optimize = optimize });
-    for ([_]*std.Build.Module{ viewer_shm, view_mod, dwarf_mod }) |mod| {
+    for ([_]*std.Build.Module{ viewer_shm, view_mod, dwarf_mod, viewer_cfg }) |mod| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 }
@@ -145,5 +148,14 @@ fn shmModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "c", .module = shm_c.createModule() }},
+    });
+}
+
+fn cfgModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, shm: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cfg.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "shm", .module = shm }},
     });
 }

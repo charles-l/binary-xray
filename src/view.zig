@@ -2,6 +2,7 @@
 //! turning its raw counters into per-function and per-line statistics.
 const std = @import("std");
 const shm = @import("shm");
+const cfg = @import("cfg");
 const Session = shm.Session;
 
 pub const AttachError = error{ NoSession, NoSuchSession, IncompatibleSession, FailedToMMAP };
@@ -221,6 +222,134 @@ pub fn callTree(gpa: std.mem.Allocator, s: *const Session, root: u32, dir: Direc
         }
     };
     try (Ctx{ .nodes = nodes.items }).walk(gpa, out, 0, 0, min);
+}
+
+pub const BranchStat = struct {
+    /// index into the function's insns
+    insn: usize,
+    /// times the conditional branch ran, and was taken
+    runs: u64,
+    taken: u64,
+
+    pub fn takenFraction(b: BranchStat) f64 {
+        return if (b.runs == 0) 0 else @as(f64, @floatFromInt(@min(b.taken, b.runs))) / @as(f64, @floatFromInt(b.runs));
+    }
+};
+
+/// Outcomes of the conditional branches of `func`'s code that have run:
+/// counted directly where the client had to, otherwise derived from the
+/// instruction counts (see cfg.zig). `insn_exec` is from insnExecCounts.
+pub fn branchStats(gpa: std.mem.Allocator, s: *const Session, func: u32, insn_exec: []const u64, out: *std.ArrayList(BranchStat)) !void {
+    out.clearRetainingCapacity();
+    const owner = blockOwner(s, func);
+    const insns = s.funcInsns(owner);
+    if (insns.len == 0 or insn_exec.len != insns.len) return;
+    const g = try cfg.Cfg.init(gpa, insns);
+    defer g.deinit(gpa);
+    const counted = s.branches[0..@min(Session.load(&s.n_branches), shm.max_branches)];
+    for (insns, 0..) |insn, k| {
+        if (insn.kind != .cbr or insn_exec[k] == 0) continue;
+        const runs = insn_exec[k];
+        const taken: u64 = switch (g.derive(insns, k)) {
+            .taken_from => |t| insn_exec[t],
+            .not_taken_from => |f| runs -| insn_exec[f],
+            .counter => for (counted, 0..) |br, i| {
+                if (br.func == owner and br.addr == insn.addr) break Session.load(&s.branch_taken[i]);
+            } else continue, // not built with a counter (yet)
+        };
+        try out.append(gpa, .{ .insn = k, .runs = runs, .taken = taken });
+    }
+}
+
+pub const Loop = struct {
+    /// index into the function's insns of the loop's first instruction (the
+    /// target of its backward branches)
+    header: usize,
+    /// times a backward branch took control back to the header
+    back: u64,
+    /// times control came into the loop from outside it
+    entries: u64,
+
+    pub fn iterationsPerEntry(l: Loop) f64 {
+        return if (l.entries == 0) 0 else @as(f64, @floatFromInt(l.back + l.entries)) / @as(f64, @floatFromInt(l.entries));
+    }
+};
+
+/// Loops of `func`'s code: targets of backward jumps and branches, taking
+/// the code from the target to the last such branch as the loop. Each time a
+/// backward branch is taken is an iteration; entries are the times control
+/// came into that range from outside: by falling into its start, or by
+/// jumping anywhere into it (compilers often enter a loop at its test, at
+/// the bottom).
+pub fn loops(gpa: std.mem.Allocator, s: *const Session, func: u32, insn_exec: []const u64, branches: []const BranchStat, out: *std.ArrayList(Loop)) !void {
+    out.clearRetainingCapacity();
+    const insns = s.funcInsns(blockOwner(s, func));
+    if (insns.len == 0 or insn_exec.len != insns.len) return;
+    const taken = struct {
+        fn f(brs: []const BranchStat, k: usize) ?u64 {
+            for (brs) |b| if (b.insn == k) return b.taken;
+            return null;
+        }
+    }.f;
+
+    // headers, their back edges, and where each loop ends
+    var ends: std.ArrayList(usize) = .empty;
+    defer ends.deinit(gpa);
+    for (insns, 0..) |insn, k| {
+        if (insn.kind != .jmp and insn.kind != .cbr) continue;
+        if (insn.target > insn.addr) continue;
+        const h = insnIndex(insns, insn.target) orelse continue;
+        const back = if (insn.kind == .jmp) insn_exec[k] else taken(branches, k) orelse continue; // not counted (yet)
+        const found: ?usize = for (out.items, 0..) |l, i| {
+            if (l.header == h) break i;
+        } else null;
+        if (found) |i| {
+            out.items[i].back += back;
+            ends.items[i] = @max(ends.items[i], k);
+        } else {
+            try out.append(gpa, .{ .header = h, .back = back, .entries = 0 });
+            try ends.append(gpa, k);
+        }
+    }
+
+    for (out.items, ends.items) |*l, e| {
+        const lo = insns[l.header].addr;
+        const hi = insns[e].addr;
+        // falling into the start
+        if (l.header > 0) {
+            const k = l.header - 1;
+            switch (insns[k].kind) {
+                .jmp, .ret, .indirect_jmp => {},
+                .cbr => l.entries += insn_exec[k] -| (taken(branches, k) orelse 0),
+                else => l.entries += insn_exec[k],
+            }
+        }
+        // jumping in from outside
+        for (insns, 0..) |insn, k| {
+            if (k >= l.header and k <= e) continue;
+            if (insn.target < lo or insn.target > hi) continue;
+            switch (insn.kind) {
+                .jmp => l.entries += insn_exec[k],
+                .cbr => l.entries += taken(branches, k) orelse 0,
+                else => {},
+            }
+        }
+    }
+    std.mem.sort(Loop, out.items, {}, struct {
+        fn lt(_: void, a: Loop, b: Loop) bool {
+            return a.header < b.header;
+        }
+    }.lt);
+}
+
+fn insnIndex(insns: []const shm.Insn, addr: u64) ?usize {
+    var lo: usize = 0;
+    var hi: usize = insns.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (insns[mid].addr < addr) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < insns.len and insns[lo].addr == addr) lo else null;
 }
 
 /// Number of blocks instrumented for `func`.
@@ -443,4 +572,67 @@ test "call trees and inclusive samples" {
         .{ .func = 2, .depth = 1, .samples = 80 },
         .{ .func = 3, .depth = 1, .samples = 10 },
     }, rows.items);
+}
+
+test "branches and loops" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    @memset(std.mem.asBytes(s), 0);
+    s.n_funcs = 1;
+    s.funcs[0].inlined_into = shm.none;
+    // 10: entry; 12: loop header; 14: if (jcc to 18); 16: ...; 18: jcc back to 12; 20: ret
+    const kinds = [_]shm.InsnKind{ .other, .other, .cbr, .other, .cbr, .ret };
+    const targets = [_]u64{ 0, 0, 18, 0, 12, 0 };
+    for (kinds, targets, 0..) |kd, t, i| s.insns[i] = .{ .addr = 10 + 2 * i, .target = t, .file = 0, .line = 0, .len = 2, .kind = kd, .text = @splat(0) };
+    s.n_insns = 6;
+    s.funcs[0].insn_count = 6;
+    s.n_branches = 2;
+    s.branches[0] = .{ .addr = 14, .func = 0 };
+    s.branches[1] = .{ .addr = 18, .func = 0 };
+    s.branch_taken[0] = 100; // the if: 100 of 300
+    s.branch_taken[1] = 290; // back edge: 3 calls x 100 iterations - 3 exits... 290
+
+    const exec = [_]u64{ 10, 300, 300, 200, 300, 10 };
+    var br: std.ArrayList(BranchStat) = .empty;
+    defer br.deinit(gpa);
+    try branchStats(gpa, s, 0, &exec, &br);
+    try std.testing.expectEqual(@as(usize, 2), br.items.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 3.0), br.items[0].takenFraction(), 1e-9);
+
+    var lp: std.ArrayList(Loop) = .empty;
+    defer lp.deinit(gpa);
+    try loops(gpa, s, 0, &exec, br.items, &lp);
+    try std.testing.expectEqual(@as(usize, 1), lp.items.len);
+    try std.testing.expectEqual(@as(usize, 1), lp.items[0].header);
+    try std.testing.expectEqual(@as(u64, 10), lp.items[0].entries);
+    try std.testing.expectApproxEqAbs(@as(f64, 30), lp.items[0].iterationsPerEntry(), 1e-9);
+}
+
+test "rotated loop entered at its test" {
+    const gpa = std.testing.allocator;
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    @memset(std.mem.asBytes(s), 0);
+    s.n_funcs = 1;
+    s.funcs[0].inlined_into = shm.none;
+    // 10: jmp 16 (to the test); 12: body; 14: body; 16: test; 18: jcc back to 12; 20: ret
+    const kinds = [_]shm.InsnKind{ .jmp, .other, .other, .other, .cbr, .ret };
+    const targets = [_]u64{ 16, 0, 0, 0, 12, 0 };
+    for (kinds, targets, 0..) |kd, t, i| s.insns[i] = .{ .addr = 10 + 2 * i, .target = t, .file = 0, .line = 0, .len = 2, .kind = kd, .text = @splat(0) };
+    s.n_insns = 6;
+    s.funcs[0].insn_count = 6;
+    s.n_branches = 1;
+    s.branches[0] = .{ .addr = 18, .func = 0 };
+    s.branch_taken[0] = 400; // 4 calls x 100 iterations
+    const exec = [_]u64{ 4, 400, 400, 404, 404, 4 };
+    var br: std.ArrayList(BranchStat) = .empty;
+    defer br.deinit(gpa);
+    try branchStats(gpa, s, 0, &exec, &br);
+    var lp: std.ArrayList(Loop) = .empty;
+    defer lp.deinit(gpa);
+    try loops(gpa, s, 0, &exec, br.items, &lp);
+    try std.testing.expectEqual(@as(usize, 1), lp.items.len);
+    try std.testing.expectEqual(@as(u64, 4), lp.items[0].entries);
+    try std.testing.expectApproxEqAbs(@as(f64, 101), lp.items[0].iterationsPerEntry(), 1e-9);
 }
